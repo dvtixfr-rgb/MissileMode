@@ -110,7 +110,7 @@ local recent = {}
 local function record(r,baseline)
     if known[r] or not r:IsA("BasePart") or not path(r) then return end
     known[r]=true
-    if baseline or live or watch or (not armed and (count>=7 or not eclipse())) then return end
+    if baseline or live or watch or (not armed and not eclipse()) then return end
     local now=clock()
     for obj,a in pairs(recent) do
         if now-a.time>3 or not obj.Parent then recent[obj]=nil end
@@ -195,10 +195,15 @@ local function frame()
         return root,taxi:GetAttribute("EclipseForward") or root.CFrame.LookVector
     end
 end
+-- Permanent slot IDs. Missing rockets never shift the rest of a wing.
+local order={4,3,5,2,6,1,7}
+local width=#order
 local function slotOffset(i)
-    local lane=i-4
+    local row=math.floor((i-1)/width)
+    local lane=(i-1)%width-3
     local n=math.abs(lane)
-    return forward:Cross(Y)*(lane*8)-forward*(17+n*5)+Y*(10+n*1.5)
+    local spread=8+(row%2)*1.25
+    return forward:Cross(Y)*(lane*spread)-forward*(17+n*5+row*16)+Y*(10+n*1.5+row*5)
 end
 local function ease(x)
     x=math.clamp(x,0,1)
@@ -288,11 +293,23 @@ local function storeFlight(s)
     for _,a in ipairs(s.items) do
         if eligible(a.r) then table.insert(incoming,a.r) end
     end
-    for _,i in ipairs({4,3,5,2,6,1,7}) do
-        if #slots>=#incoming then break end
-        if not reserve[i] then table.insert(slots,i) end
+    local row=0
+    while #slots<#incoming do
+        for _,lane in ipairs(order) do
+            if #slots==#incoming then break end
+            local i=row*width+lane
+            if not reserve[i] then table.insert(slots,i) end
+        end
+        row=row+1
     end
-    table.sort(slots)
+    local ceiling=33+5*math.max(0,row-1)
+    for _,a in pairs(reserve) do
+        ceiling=math.max(ceiling,a.dest.Y+18)
+    end
+    table.sort(slots,function(a,b)
+        local x,y=slotOffset(a):Dot(right),slotOffset(b):Dot(right)
+        return x<y or (x==y and a<b)
+    end)
     table.sort(incoming,function(a,b)
         return (a.Position-b.Position):Dot(right)<0
     end)
@@ -303,7 +320,7 @@ local function storeFlight(s)
         local start=r.Position-root.Position
         local flat=start-Y*start.Y
         local dest=slotOffset(i)
-        local level=33+6*(i-1)
+        local level=ceiling+7*(j-1)
         local out=flat
         if flat.Magnitude<44 then
             local dir=s.dir-Y*s.dir.Y
@@ -319,11 +336,12 @@ local function storeFlight(s)
     for _,i in ipairs(slots) do
         reserve[i].lift=lift
         reserve[i].travel=travel
+        reserve[i].finish=lift+travel+.62
     end
-    if #incoming>#slots then print("[AEGIS] No open slots for remaining rockets.") end
 end
 
 local function pathPoint(a,t)
+    if t>=a.finish then return a.dest end
     if t<a.lift then return a.start:Lerp(a.top,ease(t/a.lift)) end
     t=t-a.lift
     if t<a.travel then return a.top:Lerp(a.above,ease(t/a.travel)) end
@@ -346,10 +364,10 @@ local function stepRack(dt)
             local offset=pathPoint(a,a.t)
             local errorPos=p+offset-r.Position
             local d=errorPos.Magnitude
-            local done=a.t>=a.lift+a.travel+.62
+            local done=a.t>=a.finish
             if done and d<1.5 then ready=ready+1 end
             -- Freeze the approach clock during a stall so recovery follows the same lane.
-            if d<7 then a.t=math.min(a.t+dt,a.lift+a.travel+.62) end
+            if d<7 then a.t=math.min(a.t+dt,a.finish) end
             local drift=(pathPoint(a,a.t)-offset)*(1/dt)
             local correction=errorPos*math.min(12,.75/dt,165/math.max(.01,d))
             command(r,v+drift+correction)
@@ -359,7 +377,7 @@ local function stepRack(dt)
     end
     if count==0 then clearRack(false) return end
     rackLabel.Visible=true
-    rackLabel.Text=string.format("AEGIS   %d/7   %s",ready,
+    rackLabel.Text=string.format("AEGIS   %d/%d   %s",ready,count,
         lagging>0 and "RETRYING" or ready<count and "RETURNING" or "IN PLACE")
 end
 
@@ -428,9 +446,8 @@ local function clearPath(start,goal,root)
 end
 local function send(root,target,speed,deadline)
     local chosen,velocity,best=nil,nil,math.huge
-    for i=1,7 do
-        local a=reserve[i]
-        if a and eligible(a.r) and (a.r.Position-root.Position-a.dest).Magnitude<2 then
+    for i,a in pairs(reserve) do
+        if a.t>=a.finish and eligible(a.r) and (a.r.Position-root.Position-a.dest).Magnitude<2 then
             local start=a.r.Position
             local delta=target.Position-start
             local v=target.AssemblyLinearVelocity
@@ -684,11 +701,6 @@ local function acquire()
         a.side=(a.r.Position-shot.origin):Dot(right)
     end
     table.sort(items,function(a,b) return a.side<b.side end)
-    -- Leave surplus projectiles on their original flight paths.
-    if shot.restock then
-        while #items>7-count do table.remove(items) end
-        if #items==0 then leave() return end
-    end
     watch={restock=shot.restock,single=shot.single,seen=shot.seen,matched=#items,items=items,dir=dir,start=shot.origin,time=now,frames=0,gap=gap}
     print(string.format("[MissileMode] %d outgoing rockets",#items))
     shot=nil
@@ -854,7 +866,7 @@ bind(Input.InputBegan,function(key,processed)
         return
     end
     if not armed then
-        if key.UserInputType==Enum.UserInputType.MouseButton1 and count<7 and eclipse() then markShot() end
+        if key.UserInputType==Enum.UserInputType.MouseButton1 and eclipse() then markShot() end
         return
     end
     if live then
