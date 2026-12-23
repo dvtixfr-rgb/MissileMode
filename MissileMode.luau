@@ -13,6 +13,7 @@ local SENSITIVITY = .0032
 local MAX_PITCH = math.rad(87)
 local NAME = "MissileModeLocal"
 local armed = false
+local count=0
 local clock = os.clock
 local live, shot, watch
 local hooks = {}
@@ -65,7 +66,7 @@ end
 local function display()
     gui:SetAttribute("FlightActive",live~=nil)
     gui:SetAttribute("Armed",armed)
-    gui.Enabled=armed
+    gui.Enabled=armed or count>0
     badge.Visible=armed and not live
     sight.Visible=live~=nil
     telemetry.Visible=live~=nil
@@ -159,8 +160,10 @@ local function markShot()
     shot = {single=fast~=nil,origin=handle.Position,time=clock(),aim=ray.Direction.Unit,
         right=cam.CFrame.RightVector,items={},seen=0,nextScan=0,branches=0,peak=0}
 end
+local reserve={}
 local function matches(a)
     local r = a.r
+    for _,a in pairs(reserve) do if a.r==r then return false end end
     if not eligible(r) then return false end
     local v = r.AssemblyLinearVelocity
     local nominal=shot.single and 400 or 200
@@ -175,10 +178,15 @@ local function matches(a)
     a.core=lateral<=12
     return true
 end
-local probe
+local gap=6
+local rackAxis
+local rackLabel=label(226,22,.12,25)
+rackLabel.Visible=false
 local function eclipse()
     local taxi=guiRoot:FindFirstChild("MetersRunning")
-    return taxi and taxi:GetAttribute("EclipseActive")==true
+    if taxi and taxi:GetAttribute("EclipseActive")==true then
+        return taxi:GetAttribute("EclipsePosition"),taxi:GetAttribute("EclipseVelocity"),taxi:GetAttribute("EclipseHeading")
+    end
 end
 local function leave(reason)
     local s = live
@@ -223,61 +231,94 @@ local function center(items)
     return total*(1/#items)
 end
 
--- One bounded movement check after leaving a held flight. No camera or targeting.
-local function finishProbe(cancel)
-    local p=probe
-    if not p then return end
-    probe=nil
-    local passed=0
-    for _,a in ipairs(p.items) do
-        if a.started and eligible(a.r) then
-            local errorPos=(a.r.Position-a.origin).Magnitude
-            if errorPos<10 then command(a.r,Vector3.zero) end
-            if not cancel and a.raised and errorPos<.6 then passed=passed+1 end
-        end
-    end
-    local result=cancel and "CANCELLED" or string.format("%d/%d RETURNED",passed,p.total)
-    badge.Text="AEGIS  "..result
-    print("[AEGIS] "..result)
+-- Stable slots. Only a held flight deliberately exited with End can enter the rack.
+local function drop(i)
+    local a=reserve[i]
+    if eligible(a.r) then command(a.r,Vector3.zero) end
+    reserve[i]=nil
+    count=count-1
 end
-local function beginProbe(s)
-    local p={items={},total=#s.items,time=0}
+local function clearRack()
+    for i=1,7 do if reserve[i] then drop(i) end end
+    rackAxis=nil
+    gap=6
+    rackLabel.Visible=false
+    display()
+end
+local function storeFlight(s)
+    local p,_,axis=eclipse()
+    if not p or not axis then return end
+    rackAxis=rackAxis or axis
+    local right=rackAxis:Cross(Y)
+    local incoming={}
     for _,a in ipairs(s.items) do
         if eligible(a.r) then
-            table.insert(p.items,{r=a.r,origin=a.r.Position})
             command(a.r,Vector3.zero)
+            table.insert(incoming,a.r)
         end
     end
-    probe=p
-    badge.Text="AEGIS  CHECKING"
-end
-local function stepProbe(dt)
-    local p=probe
-    if not p then return end
-    if not armed or not eclipse() or not pilot() or live or watch or shot or dt>.2 then
-        finishProbe(true)
-        return
+    table.sort(incoming,function(a,b) return (a.Position-b.Position):Dot(right)<0 end)
+    local slots={}
+    for _,i in ipairs({4,3,5,2,6,1,7}) do
+        if #slots>=#incoming then break end
+        if not reserve[i] then table.insert(slots,i) end
     end
-    p.time=p.time+dt
-    -- Allow the volley to coast untouched first, then lift together and return.
-    if p.time<.4 then return end
-    for _,a in ipairs(p.items) do
-        if not a.failed then
-            local r=a.r
-            if not eligible(r) or (r.Position-a.origin).Magnitude>(a.started and 10 or .75) then
-                a.failed=true
-                a.started=false
+    table.sort(slots)
+    gap=math.max(gap,s.gap)
+    for j,i in ipairs(slots) do
+        local r=incoming[j]
+        reserve[i]={r=r,stage=1,last=r.Position,stall=0}
+        count=count+1
+    end
+    if #slots<#incoming then print("[AEGIS] Rack full. Extra rockets left in place.") end
+end
+local function stepRack(dt)
+    if count==0 then return end
+    local p,v,axis=eclipse()
+    if not p or not v or not axis or not pilot() then clearRack() return end
+    dt=math.clamp(dt,.001,.1)
+    local yaw=math.clamp(math.atan2(rackAxis:Cross(axis).Y,rackAxis:Dot(axis)),-dt*1.8,dt*1.8)
+    rackAxis=rackAxis*math.cos(yaw)+Y:Cross(rackAxis)*math.sin(yaw)
+    local right=rackAxis:Cross(Y)
+    local ready=0
+    for i,a in pairs(reserve) do
+        local r=a.r
+        if not eligible(r) then
+            drop(i)
+        else
+            local offset=right*((i-4)*gap)-rackAxis*19
+            local target=p+offset+Y*14
+            local pos=r.Position
+            local flatError=target-pos-Y*(target.Y-pos.Y)
+            local feed=v+Y:Cross(offset)*(yaw/dt)
+            -- Approach above the rack, then descend vertically into the assigned lane.
+            if a.stage==3 and flatError.Magnitude>12 then a.stage=1 end
+            if a.stage==1 and pos.Y>=p.Y+31 then a.stage=2 end
+            if a.stage==2 and flatError.Magnitude<2 then a.stage=3 end
+            if a.stage==1 then
+                target=pos+Y*(p.Y+34-pos.Y)
+                feed=Y*v.Y
+            elseif a.stage==2 then
+                target=target+Y*20
+            end
+            local delta=target-pos
+            local d=delta.Magnitude
+            if a.stage==3 and d<2 then ready=ready+1 end
+            local gain=(target-a.last).Magnitude-d
+            a.stall=(d>5 and gain<dt*2) and a.stall+dt or 0
+            a.last=pos
+            if a.stall>1.5 then
+                drop(i)
+                print("[AEGIS] Slot "..i.." stopped responding.")
             else
-                a.started=true
-                local top=a.origin+Y*6
-                if p.time<1.2 and (top-r.Position).Magnitude<.6 then a.raised=true end
-                local goal=p.time<1.2 and top or a.origin
-                local delta=goal-r.Position
-                command(r,delta*math.min(10,.85/dt,16/math.max(.001,delta.Magnitude)))
+                local speed=a.stage==3 and 65 or 230
+                command(r,feed+delta*math.min(13,.85/dt,speed/math.max(.001,d)))
             end
         end
     end
-    if p.time>=2.1 then finishProbe(false) end
+    if count==0 then clearRack() return end
+    rackLabel.Visible=true
+    rackLabel.Text=string.format("AEGIS   %d/%d  IN PLACE",ready,count)
 end
 
 local function acquire()
@@ -518,11 +559,10 @@ display()
 bind(workspace.DescendantAdded,candidate)
 scanFolders(true)
 bind(Input.InputBegan,function(key,processed)
-    if key.KeyCode==K.End and (live or watch or shot or probe) then
+    if key.KeyCode==K.End and (live or watch or shot) then
         local s=live
-        finishProbe(true)
         leave()
-        if s and s.paused and eclipse() then beginProbe(s) end
+        if s and s.paused then storeFlight(s) end
         return
     end
     if processed or Input:GetFocusedTextBox() then return end
@@ -530,7 +570,6 @@ bind(Input.InputBegan,function(key,processed)
         local char=player.Character
         local hum=char and char:FindFirstChildOfClass("Humanoid")
         if hum and hum.SeatPart and not live then return end
-        finishProbe(true)
         badge.Text="G   MISSILE MODE ON"
         armed=not armed
         recent={}
@@ -544,20 +583,19 @@ bind(Input.InputBegan,function(key,processed)
             live.hold=center(live.items)
         end
     elseif key.UserInputType==Enum.UserInputType.MouseButton1 then
-        finishProbe(true)
         badge.Text="G   MISSILE MODE ON"
         markShot()
     end
 end)
-bind(Input.WindowFocusReleased,function() finishProbe(true) leave() end)
-bind(Input.TextBoxFocused,function() finishProbe(true) leave() end)
-bind(game:GetService("GuiService").MenuOpened,function() finishProbe(true) leave() end)
-bind(player.CharacterRemoving,function() finishProbe(true) leave() end)
-bind(Run.PreSimulation,stepProbe)
+bind(Input.WindowFocusReleased,function() leave() end)
+bind(Input.TextBoxFocused,function() leave() end)
+bind(game:GetService("GuiService").MenuOpened,function() leave() end)
+bind(player.CharacterRemoving,function() clearRack() leave() end)
+bind(Run.PreSimulation,stepRack)
 bind(Run.PreSimulation,flight)
 bind(Run.PreRender,render)
 bind(gui.Destroying,function()
-    finishProbe(true)
+    clearRack()
     armed=false
     leave()
     for _,connection in ipairs(hooks) do connection:Disconnect() end
