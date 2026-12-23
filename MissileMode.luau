@@ -1,4 +1,5 @@
 -- MissileMode | G toggles on foot, End leaves one flight. Starts off.
+-- Airborne Eclipse: G off fills empty slots on fire. G on controls the camera.
 -- FastRocket and MultiRocket share mouse steering, U boost, K precision and L hold.
 local Players = game:GetService("Players")
 local Input = game:GetService("UserInputService")
@@ -98,12 +99,18 @@ local function eligible(r)
         and r.AssemblyMass>0 and r.AssemblyMass<math.huge and ownerOK(r)
 end
 -- Capture before the click callback too. Spawn order is not guaranteed.
+local function eclipse()
+    local taxi=guiRoot:FindFirstChild("MetersRunning")
+    if taxi and taxi:GetAttribute("EclipseActive")==true then
+        return taxi:GetAttribute("EclipsePosition"),taxi:GetAttribute("EclipseVelocity"),taxi:GetAttribute("EclipseHeading")
+    end
+end
 local known = setmetatable({}, {__mode="k"})
 local recent = {}
 local function record(r,baseline)
     if known[r] or not r:IsA("BasePart") or not path(r) then return end
     known[r]=true
-    if baseline or not armed or live or watch then return end
+    if baseline or live or watch or (not armed and (count>=7 or not eclipse())) then return end
     local now=clock()
     for obj,a in pairs(recent) do
         if now-a.time>3 or not obj.Parent then recent[obj]=nil end
@@ -157,7 +164,7 @@ local function markShot()
     local m = Input:GetMouseLocation()
     local ray = cam:ViewportPointToRay(m.X,m.Y)
     if shot and (shot.first or clock()-shot.time<.25) then return end
-    shot = {single=fast~=nil,origin=handle.Position,time=clock(),aim=ray.Direction.Unit,
+    shot = {restock=not armed,single=fast~=nil,origin=handle.Position,time=clock(),aim=ray.Direction.Unit,
         right=cam.CFrame.RightVector,items={},seen=0,nextScan=0,branches=0,peak=0}
 end
 local reserve={}
@@ -182,12 +189,6 @@ local gap=6
 local rackAxis
 local rackLabel=label(226,22,.12,25)
 rackLabel.Visible=false
-local function eclipse()
-    local taxi=guiRoot:FindFirstChild("MetersRunning")
-    if taxi and taxi:GetAttribute("EclipseActive")==true then
-        return taxi:GetAttribute("EclipsePosition"),taxi:GetAttribute("EclipseVelocity"),taxi:GetAttribute("EclipseHeading")
-    end
-end
 local function leave(reason)
     local s = live
     live,watch,shot = nil,nil,nil
@@ -267,7 +268,7 @@ local function storeFlight(s)
     gap=math.max(gap,s.gap)
     for j,i in ipairs(slots) do
         local r=incoming[j]
-        reserve[i]={r=r,stage=1,last=r.Position,stall=0}
+        reserve[i]={r=r,stage=1,stall=0}
         count=count+1
     end
     if #slots<#incoming then print("[AEGIS] Rack full. Extra rockets left in place.") end
@@ -278,9 +279,9 @@ local function stepRack(dt)
     if not p or not v or not axis or not pilot() then clearRack() return end
     dt=math.clamp(dt,.001,.1)
     local yaw=math.clamp(math.atan2(rackAxis:Cross(axis).Y,rackAxis:Dot(axis)),-dt*1.8,dt*1.8)
-    rackAxis=rackAxis*math.cos(yaw)+Y:Cross(rackAxis)*math.sin(yaw)
+    rackAxis=(rackAxis*math.cos(yaw)+Y:Cross(rackAxis)*math.sin(yaw)).Unit
     local right=rackAxis:Cross(Y)
-    local ready=0
+    local ready,lagging=0,0
     for i,a in pairs(reserve) do
         local r=a.r
         if not eligible(r) then
@@ -292,33 +293,41 @@ local function stepRack(dt)
             local flatError=target-pos-Y*(target.Y-pos.Y)
             local feed=v+Y:Cross(offset)*(yaw/dt)
             -- Approach above the rack, then descend vertically into the assigned lane.
-            if a.stage==3 and flatError.Magnitude>12 then a.stage=1 end
+            if a.stage==3 and flatError.Magnitude>30 then a.stage=1 end
             if a.stage==1 and pos.Y>=p.Y+31 then a.stage=2 end
-            if a.stage==2 and flatError.Magnitude<2 then a.stage=3 end
+            if a.stage==2 and flatError.Magnitude<3 then a.stage=3 end
             if a.stage==1 then
                 target=pos+Y*(p.Y+34-pos.Y)
-                feed=Y*v.Y
+                feed=v
             elseif a.stage==2 then
                 target=target+Y*20
             end
             local delta=target-pos
             local d=delta.Magnitude
             if a.stage==3 and d<2 then ready=ready+1 end
-            local gain=(target-a.last).Magnitude-d
-            a.stall=(d>5 and gain<dt*2) and a.stall+dt or 0
-            a.last=pos
-            if a.stall>1.5 then
-                drop(i)
-                print("[AEGIS] Slot "..i.." stopped responding.")
+            -- Keep the slot alive through temporary physics stalls. Measure actual
+            -- distance to the moving slot, not displacement in world space.
+            if d<3 or not a.error or d<a.error-dt then
+                a.stall=0
             else
-                local speed=a.stage==3 and 65 or 230
-                command(r,feed+delta*math.min(13,.85/dt,speed/math.max(.001,d)))
+                a.stall=a.stall+dt
             end
+            a.error=d
+            if a.stall>1.5 then
+                lagging=lagging+1
+                if not a.warned then
+                    print("[AEGIS] Slot "..i.." delayed, still tracking.")
+                    a.warned=true
+                end
+            elseif d<2 then a.warned=false end
+            local speed=a.stage==3 and 145 or 230
+            command(r,feed+delta*math.min(17,.88/dt,speed/math.max(.001,d)))
         end
     end
     if count==0 then clearRack() return end
     rackLabel.Visible=true
-    rackLabel.Text=string.format("AEGIS   %d/%d  IN PLACE",ready,count)
+    rackLabel.Text=string.format("AEGIS   %d/7   %s",ready,
+        lagging>0 and "RETRYING" or ready<count and "RETURNING" or "IN PLACE")
 end
 
 local function acquire()
@@ -345,9 +354,17 @@ local function acquire()
         end
         if waiting then return end
         print(string.format("[MissileMode] Saw %d | matched %d | responsive %d",w.seen,w.matched,#w.items))
-        if #w.items<(w.single and 1 or 2) then
+        if #w.items<((w.restock or w.single) and 1 or 2) then
             for _,a in ipairs(w.items) do command(a.r,a.velocity) end
             leave("No responsive group. Flight cancelled.")
+            return
+        end
+        if w.restock then
+            watch=nil
+            if eclipse() then storeFlight(w) else
+                for _,a in ipairs(w.items) do command(a.r,a.velocity) end
+            end
+            display()
             return
         end
         local c=center(w.items)
@@ -418,7 +435,12 @@ local function acquire()
         a.side=(a.r.Position-shot.origin):Dot(right)
     end
     table.sort(items,function(a,b) return a.side<b.side end)
-    watch={single=shot.single,seen=shot.seen,matched=#items,items=items,dir=dir,start=shot.origin,time=now,frames=0,gap=gap}
+    -- Leave surplus projectiles on their original flight paths.
+    if shot.restock then
+        while #items>7-count do table.remove(items) end
+        if #items==0 then leave() return end
+    end
+    watch={restock=shot.restock,single=shot.single,seen=shot.seen,matched=#items,items=items,dir=dir,start=shot.origin,time=now,frames=0,gap=gap}
     print(string.format("[MissileMode] %d outgoing rockets",#items))
     shot=nil
     for _,a in ipairs(items) do
@@ -455,7 +477,10 @@ local function prune(s,dt)
 end
 
 local function flight(dt)
-    if not armed then return end
+    if not armed then
+        if not watch and not shot then return end
+        if not eclipse() then leave() return end
+    end
     if not pilot() or Input:GetFocusedTextBox() then
         if live or watch or shot then leave() end
         return
@@ -571,12 +596,16 @@ bind(Input.InputBegan,function(key,processed)
         local hum=char and char:FindFirstChildOfClass("Humanoid")
         if hum and hum.SeatPart and not live then return end
         badge.Text="G   MISSILE MODE ON"
+        if shot or watch then leave() end
         armed=not armed
         recent={}
         if armed then scanFolders(true) display() else leave() end
         return
     end
-    if not armed then return end
+    if not armed then
+        if key.UserInputType==Enum.UserInputType.MouseButton1 and count<7 and eclipse() then markShot() end
+        return
+    end
     if live then
         if key.KeyCode==K.L then
             live.paused=not live.paused
