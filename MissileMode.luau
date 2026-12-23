@@ -58,7 +58,13 @@ legend.Text = "U BOOST   K SLOW   L HOLD   END EXIT"
 
 local badge = label(180,22,.12,0)
 badge.Text = "G   MISSILE MODE ON"
+local function jeepCamera()
+    local taxi=guiRoot:FindFirstChild("MetersRunning")
+    return taxi and taxi:GetAttribute("JeepCamera")==true
+end
 local function display()
+    gui:SetAttribute("FlightActive",live~=nil)
+    gui:SetAttribute("Armed",armed)
     gui.Enabled=armed
     badge.Visible=armed and not live
     sight.Visible=live~=nil
@@ -139,7 +145,7 @@ local function collect(now)
     end
 end
 local function markShot()
-    if live or watch or not pilot() then return end
+    if live or watch or not pilot() or jeepCamera() then return end
     local fast = player.Character:FindFirstChild("FastRocket")
     local multi = player.Character:FindFirstChild("MultiRocket")
     if fast and multi then return end
@@ -188,7 +194,7 @@ end
 
 local function enter(w)
     local cam = workspace.CurrentCamera
-    if not cam or not pilot() then leave() return end
+    if not cam or not pilot() or jeepCamera() then leave() return end
     local yaw = math.atan2(-w.dir.X,-w.dir.Z)
     local pitch = math.clamp(math.asin(math.clamp(w.dir.Y,-1,1)),-MAX_PITCH,MAX_PITCH)
     local rotation = CFrame.Angles(0,yaw,0)*CFrame.Angles(pitch,0,0)
@@ -446,6 +452,7 @@ local function render(dt)
     end
 end
 
+display()
 bind(workspace.DescendantAdded,candidate)
 scanFolders(true)
 bind(Input.InputBegan,function(key,processed)
