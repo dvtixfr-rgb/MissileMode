@@ -64,10 +64,12 @@ local function jeepCamera()
     local taxi=guiRoot:FindFirstChild("MetersRunning")
     return taxi and taxi:GetAttribute("JeepCamera")==true
 end
+local message=label(320,22,.12,50)
+message.Visible=false
 local function display()
     gui:SetAttribute("FlightActive",live~=nil)
     gui:SetAttribute("Armed",armed)
-    gui.Enabled=armed or count>0
+    gui.Enabled=armed or count>0 or message.Visible
     badge.Visible=armed and not live
     sight.Visible=live~=nil
     telemetry.Visible=live~=nil
@@ -85,7 +87,7 @@ local function path(r)
     return d and d.Parent==workspace and d.Name=="Debris"
         and f.Name=="Explosives" and r.Name=="Rocket"
 end
-local function ownerOK(r)
+local function shooterTagMatches(r)
     local uid = r:GetAttribute("ShooterUserId")
     if uid~=nil then return tonumber(uid)==player.UserId end
     local c = r:FindFirstChild("creator") or r:FindFirstChild("Creator")
@@ -96,7 +98,7 @@ local function ownerOK(r)
 end
 local function eligible(r)
     return r and path(r) and not r.Anchored and r.AssemblyRootPart==r
-        and r.AssemblyMass>0 and r.AssemblyMass<math.huge and ownerOK(r)
+        and r.AssemblyMass>0 and r.AssemblyMass<math.huge and shooterTagMatches(r)
 end
 -- Capture before the click callback too. Spawn order is not guaranteed.
 local function eclipse()
@@ -358,7 +360,7 @@ local function stepRack(dt)
     if count==0 then clearRack() return end
     rackLabel.Visible=true
     rackLabel.Text=string.format("AEGIS   %d/%d   %s",ready,count,
-        lagging>0 and "RETRYING" or ready<count and "RETURNING" or "IN PLACE")
+        lagging>0 and "RETRYING" or ready<count and "RETURNING" or "LOCAL")
 end
 
 -- Connor Vision's active team list. Unknown and neutral teams cannot deploy.
@@ -377,8 +379,93 @@ local function opponent(p)
 end
 local flights={}
 local launchAt=0
-local message=label(300,22,.12,50)
-message.Visible=false
+-- Read-only client observations. A nearby Explosion is not a hit receipt and
+-- neither a local position nor a shooter tag establishes network ownership.
+local audits, effects = {}, {}
+local function observeVolley(kind,items)
+    local batch={kind=kind,session=kind=="RC" and live or nil,total=#items,tracked={},started=0,moved=0,still=0,
+        removed=0,hidden=0,visibleFX=0,hiddenFX=0}
+    for _,entry in ipairs(items) do
+        local a=kind=="H" and reserve[entry] or entry
+        local r=a.r
+        batch.tracked[r]={slot=kind=="H" and entry or nil,last=r.Position}
+    end
+    audits[batch]=true
+end
+local function observeEffect(obj)
+    if not next(audits) or not obj:IsA("Explosion") then return end
+    if #effects>=128 then table.remove(effects,1) end
+    effects[#effects+1]={time=clock(),position=obj.Position,
+        visible=obj.Visible and (obj.LocalTransparencyModifier or 0)<1}
+end
+local function finishSample(batch,s)
+    local closest,match=24,nil
+    for _,fx in ipairs(effects) do
+        if math.abs(fx.time-s.ended)<=.4 then
+            local distance=(fx.position-s.last).Magnitude
+            if distance<closest then closest,match=distance,fx end
+        end
+    end
+    if match then
+        if match.visible then batch.visibleFX=batch.visibleFX+1
+        else batch.hiddenFX=batch.hiddenFX+1 end
+    end
+end
+local function sampleLocalView()
+    if not next(audits) then return end
+    local now=clock()
+    while effects[1] and now-effects[1].time>1.25 do table.remove(effects,1) end
+    for batch in pairs(audits) do
+        for r,s in pairs(batch.tracked) do
+            if s.ended then
+                if now-s.ended>=.45 then
+                    if s.started then finishSample(batch,s) end
+                    batch.tracked[r]=nil
+                end
+            else
+                local present=r:IsDescendantOf(workspace)
+                local slot=s.slot and reserve[s.slot]
+                local active=batch.kind=="H" and flights[r]~=nil
+                    or batch.kind=="RC" and live==batch.session
+                if present and active then
+                    local pos=r.Position
+                    if not s.started then
+                        s.started=true
+                        s.sampleAt=now
+                        s.samplePos=pos
+                        batch.started=batch.started+1
+                    end
+                    if not s.hidden and (r.Transparency>=1 or (r.LocalTransparencyModifier or 0)>=1) then
+                        s.hidden=true
+                        batch.hidden=batch.hidden+1
+                    end
+                    if not s.moved and (pos-s.samplePos).Magnitude>=1 then
+                        s.moved=true
+                        batch.moved=batch.moved+1
+                    end
+                    if batch.kind=="H" and now-s.sampleAt>=.5 then
+                        if not s.still and (pos-s.samplePos).Magnitude<1 then
+                            s.still=true
+                            batch.still=batch.still+1
+                        end
+                        s.sampleAt,s.samplePos=now,pos
+                    end
+                    s.last=pos
+                elseif not present or batch.kind=="RC" or s.started or not slot or slot.r~=r or not slot.order then
+                    s.ended=now
+                    if not present then batch.removed=batch.removed+1 end
+                end
+            end
+        end
+        if not next(batch.tracked) then
+            local stall=batch.kind=="H" and (" | paused motion "..batch.still) or ""
+            print(string.format("[Eclipse/local] %s | active %d/%d | moved %d%s | removed %d | transparent %d | endpoints near Explosion (enabled/hidden) %d/%d",
+                batch.kind,batch.started,batch.total,batch.moved,stall,batch.removed,batch.hidden,batch.visibleFX,batch.hiddenFX))
+            audits[batch]=nil
+        end
+    end
+    if not next(audits) then effects={} end
+end
 local untilTime=0
 local function notify(text)
     message.Text=text
@@ -409,7 +496,8 @@ local function deploy()
         a.order={p=t.p,body=t.body,at=launchAt}
         launchAt=launchAt+.14
     end
-    notify(string.format("ECLIPSE   %d LAUNCHES   %d TARGETS",#slots,math.min(#targets,#slots)))
+    observeVolley("H",slots)
+    notify(string.format("ECLIPSE   %d QUEUED   %d TARGETS",#slots,math.min(#targets,#slots)))
 end
 -- Look for a clear detour above or around the first obstacle. Keep it until
 -- passed so small changes to the camera or target don't flip the route.
@@ -528,7 +616,7 @@ local function acquire()
             end
         end
         if waiting then return end
-        print(string.format("[MissileMode] Saw %d | matched %d | responsive %d",w.seen,w.matched,#w.items))
+        print(string.format("[MissileMode] Saw %d | matched %d | local response %d",w.seen,w.matched,#w.items))
         if #w.items<((w.restock or w.single) and 1 or 2) then
             for _,a in ipairs(w.items) do command(a.r,a.velocity) end
             leave("No responsive group. Flight cancelled.")
@@ -551,7 +639,10 @@ local function acquire()
         w.r=w.items[math.ceil(#w.items/2)].r
         w.origin=c
         enter(w)
-        if live then live.center=c end
+        if live then
+            live.center=c
+            observeVolley("RC",live.items)
+        end
         return
     end
     if not shot then return end
@@ -753,6 +844,8 @@ end
 
 display()
 bind(workspace.DescendantAdded,candidate)
+bind(workspace.DescendantAdded,observeEffect)
+bind(Run.Heartbeat,sampleLocalView)
 scanFolders(true)
 bind(Input.InputBegan,function(key,processed)
     if key.KeyCode==K.End and (live or watch or shot) then
