@@ -185,11 +185,23 @@ local function matches(a)
     a.core=lateral<=12
     return true
 end
-local radius,height,spin=18,14,2*math.pi/12
-local phase=0
-local function radial(slot,angle)
-    local a=angle+(slot-1)*2*math.pi/7
-    return Vector3.new(math.cos(a)*radius,height,math.sin(a)*radius)
+local carrier,forward
+local function frame()
+    local taxi=guiRoot:FindFirstChild("MetersRunning")
+    local link=taxi and taxi:FindFirstChild("EclipseRackRoot")
+    local root=link and link.Value
+    if root and root.Parent and not root.Anchored and eclipse() and pilot() then
+        return root,taxi:GetAttribute("EclipseForward") or root.CFrame.LookVector
+    end
+end
+local function slotOffset(i)
+    local lane=i-4
+    local n=math.abs(lane)
+    return forward:Cross(Y)*(lane*8)-forward*(17+n*5)+Y*(10+n*1.5)
+end
+local function ease(x)
+    x=math.clamp(x,0,1)
+    return x*x*(3-2*x)
 end
 local rackLabel=label(226,22,.12,25)
 rackLabel.Visible=false
@@ -236,97 +248,115 @@ local function center(items)
     return total*(1/#items)
 end
 
--- Stable slots. Only a held flight deliberately exited with End can enter the rack.
-local function drop(i)
-    local a=reserve[i]
-    if eligible(a.r) then command(a.r,Vector3.zero) end
-    reserve[i]=nil
-    count=count-1
-end
-local function clearRack()
-    for i=1,7 do if reserve[i] then drop(i) end end
-    phase=0
+-- Never transfer the reserve to a character or another Jeep.
+local function clearRack(release)
+    local nearest,dist=nil,math.huge
+    if release and count>0 then
+        local origin=carrier and carrier.Position
+        if origin then
+            for _,other in ipairs(Players:GetPlayers()) do
+                local ch=other~=player and other.Character
+                local h=ch and ch:FindFirstChildOfClass("Humanoid")
+                local body=ch and ch:FindFirstChild("HumanoidRootPart")
+                if body and h and h.Health>0 then
+                    local d=(body.Position-origin).Magnitude
+                    if d<dist then nearest,dist=body.Position,d end
+                end
+            end
+        end
+    end
+    for i,a in pairs(reserve) do
+        if eligible(a.r) then
+            local delta=nearest and nearest-a.r.Position or -Y
+            local dir=delta.Magnitude>.01 and delta.Unit or -Y
+            command(a.r,release and dir*CRUISE or Vector3.zero)
+        end
+        reserve[i]=nil
+    end
+    count,carrier,forward=0,nil,nil
     rackLabel.Visible=false
     display()
 end
+
 local function storeFlight(s)
-    if not eclipse() then return end
-    local incoming={}
+    local root,axis=frame()
+    if not root or (carrier and root~=carrier) then return end
+    carrier,forward=root,forward or axis
+    local right=forward:Cross(Y)
+    local incoming,slots={},{}
     for _,a in ipairs(s.items) do
-        if eligible(a.r) then
-            command(a.r,Vector3.zero)
-            table.insert(incoming,a.r)
-        end
+        if eligible(a.r) then table.insert(incoming,a.r) end
     end
-    -- Free slots are spaced out for small volleys. Never renumber survivors.
-    for _,i in ipairs({1,4,6,2,5,7,3}) do
-        if #incoming==0 then break end
-        if not reserve[i] then
-            local r=table.remove(incoming)
-            reserve[i]={r=r,stage=1,stall=0}
-            count=count+1
-        end
+    for _,i in ipairs({4,3,5,2,6,1,7}) do
+        if #slots>=#incoming then break end
+        if not reserve[i] then table.insert(slots,i) end
     end
-    if #incoming>0 then print("[AEGIS] Rack full. Extra rockets left in place.") end
+    table.sort(slots)
+    table.sort(incoming,function(a,b)
+        return (a.Position-b.Position):Dot(right)<0
+    end)
+    -- The volley rises together, crosses above the rider, then descends in parallel.
+    local lift,travel=.46,.55
+    for j,i in ipairs(slots) do
+        local r=incoming[j]
+        local start=r.Position-root.Position
+        local flat=start-Y*start.Y
+        local dest=slotOffset(i)
+        local level=33+6*(i-1)
+        local out=flat
+        if flat.Magnitude<44 then
+            local dir=s.dir-Y*s.dir.Y
+            out=flat+(dir.Magnitude>.1 and dir.Unit or forward)*32
+        end
+        local top=out+Y*level
+        local above=dest+Y*(level-dest.Y)
+        lift=math.max(lift,(top-start).Magnitude/154)
+        travel=math.max(travel,(above-top).Magnitude/154)
+        reserve[i]={r=r,start=start,top=top,above=above,dest=dest,t=0,stall=0}
+        count=count+1
+    end
+    for _,i in ipairs(slots) do
+        reserve[i].lift=lift
+        reserve[i].travel=travel
+    end
+    if #incoming>#slots then print("[AEGIS] No open slots for remaining rockets.") end
 end
+
+local function pathPoint(a,t)
+    if t<a.lift then return a.start:Lerp(a.top,ease(t/a.lift)) end
+    t=t-a.lift
+    if t<a.travel then return a.top:Lerp(a.above,ease(t/a.travel)) end
+    return a.above:Lerp(a.dest,ease((t-a.travel)/.62))
+end
+
 local function stepRack(dt)
     if count==0 then return end
-    local person=pilot()
-    if not person then clearRack() return end
-    local taxi=guiRoot:FindFirstChild("MetersRunning")
-    local p,v=person.Position,person.AssemblyLinearVelocity
-    local link=taxi and taxi:FindFirstChild("EclipseRackRoot")
-    local root=link and link.Value
-    if root and root.Parent then
-        p,v=root.Position,root.AssemblyLinearVelocity
-    end
+    local root=frame()
+    if not root or root~=carrier then clearRack(true) return end
+    local p,v=root.Position,root.AssemblyLinearVelocity
     dt=math.clamp(dt,.001,.1)
-    local nextPhase=(phase+dt*spin)%(2*math.pi)
     local ready,lagging=0,0
     for i,a in pairs(reserve) do
         local r=a.r
         if not eligible(r) then
-            drop(i)
+            reserve[i]=nil
+            count=count-1
         else
-            local offset=radial(i,phase)
-            local target=p+offset
-            local pos=r.Position
-            local flatError=target-pos-Y*(target.Y-pos.Y)
-            local feed=v+(radial(i,nextPhase)-offset)*(1/dt)
-            -- Approach above the rack, then descend vertically into the assigned lane.
-            if a.stage==3 and flatError.Magnitude>30 then a.stage=1 end
-            if a.stage==1 and pos.Y>=p.Y+31 then a.stage=2 end
-            if a.stage==2 and flatError.Magnitude<3 then a.stage=3 end
-            if a.stage==1 then
-                target=pos+Y*(p.Y+34-pos.Y)
-                feed=v
-            elseif a.stage==2 then
-                target=target+Y*20
-            end
-            local delta=target-pos
-            local d=delta.Magnitude
-            if a.stage==3 and d<2 then ready=ready+1 end
-            -- Keep the slot alive through temporary physics stalls. Measure actual
-            -- distance to the moving slot, not displacement in world space.
-            if d<3 or not a.error or d<a.error-dt then
-                a.stall=0
-            else
-                a.stall=a.stall+dt
-            end
-            a.error=d
-            if a.stall>1.5 then
-                lagging=lagging+1
-                if not a.warned then
-                    print("[AEGIS] Slot "..i.." delayed, still tracking.")
-                    a.warned=true
-                end
-            elseif d<2 then a.warned=false end
-            local speed=a.stage==3 and 145 or 230
-            command(r,feed+delta*math.min(17,.88/dt,speed/math.max(.001,d)))
+            local offset=pathPoint(a,a.t)
+            local errorPos=p+offset-r.Position
+            local d=errorPos.Magnitude
+            local done=a.t>=a.lift+a.travel+.62
+            if done and d<1.5 then ready=ready+1 end
+            -- Freeze the approach clock during a stall so recovery follows the same lane.
+            if d<7 then a.t=math.min(a.t+dt,a.lift+a.travel+.62) end
+            local drift=(pathPoint(a,a.t)-offset)*(1/dt)
+            local correction=errorPos*math.min(12,.75/dt,165/math.max(.01,d))
+            command(r,v+drift+correction)
+            a.stall=d>7 and a.stall+dt or 0
+            if a.stall>1.5 then lagging=lagging+1 end
         end
     end
-    phase=nextPhase
-    if count==0 then clearRack() return end
+    if count==0 then clearRack(false) return end
     rackLabel.Visible=true
     rackLabel.Text=string.format("AEGIS   %d/7   %s",ready,
         lagging>0 and "RETRYING" or ready<count and "RETURNING" or "IN PLACE")
@@ -415,6 +445,7 @@ local function acquire()
         end
         return
     end
+    if shot.restock and now-shot.first<.16 then return end
     if not shot.single and #items<7 and now-shot.first<.34 then return end
     if (shot.single and #items~=1) or (not shot.single and (#items<2 or #items>10)) then
         leave(string.format("No clear volley (%d matching rockets).",#items))
@@ -621,7 +652,7 @@ end)
 bind(Input.WindowFocusReleased,function() leave() end)
 bind(Input.TextBoxFocused,function() leave() end)
 bind(game:GetService("GuiService").MenuOpened,function() leave() end)
-bind(player.CharacterRemoving,function() clearRack() leave() end)
+bind(player.CharacterRemoving,function() clearRack(true) leave() end)
 bind(Run.PreSimulation,stepRack)
 bind(Run.PreSimulation,flight)
 bind(Run.PreRender,render)
