@@ -168,7 +168,7 @@ local function markShot()
         right=cam.CFrame.RightVector,items={},seen=0,nextScan=0,branches=0,peak=0}
 end
 local reserve={}
-local own=setmetatable({},{__mode="k"})
+
 local function matches(a)
     local r = a.r
     for _,a in pairs(reserve) do if a.r==r then return false end end
@@ -255,35 +255,15 @@ local function center(items)
 end
 
 -- Never transfer the reserve to a character or another Jeep.
-local function clearRack(release)
-    local nearest,dist=nil,math.huge
-    if release and count>0 then
-        local origin=carrier and carrier.Position
-        if origin then
-            for _,other in ipairs(Players:GetPlayers()) do
-                local ch=other~=player and other.Character
-                local h=ch and ch:FindFirstChildOfClass("Humanoid")
-                local body=ch and ch:FindFirstChild("HumanoidRootPart")
-                if body and h and h.Health>0 then
-                    local d=(body.Position-origin).Magnitude
-                    if d<dist then nearest,dist=body.Position,d end
-                end
-            end
-        end
-    end
+local function clearRack()
     for i,a in pairs(reserve) do
-        if eligible(a.r) then
-            local delta=nearest and nearest-a.r.Position or -Y
-            local dir=delta.Magnitude>.01 and delta.Unit or -Y
-            command(a.r,release and dir*CRUISE or Vector3.zero)
-        end
+        if eligible(a.r) then command(a.r,Y*50) end
         reserve[i]=nil
     end
     count,carrier,forward=0,nil,nil
     rackLabel.Visible=false
     display()
 end
-
 local function storeFlight(s)
     local root,axis=frame()
     if not root or (carrier and root~=carrier) then return end
@@ -351,7 +331,7 @@ end
 local function stepRack(dt)
     if count==0 then return end
     local root=frame()
-    if not root or root~=carrier then clearRack(true) return end
+    if not root or root~=carrier then clearRack() return end
     local p,v=root.Position,root.AssemblyLinearVelocity
     dt=math.clamp(dt,.001,.1)
     local ready,lagging=0,0
@@ -375,249 +355,152 @@ local function stepRack(dt)
             if a.stall>1.5 then lagging=lagging+1 end
         end
     end
-    if count==0 then clearRack(false) return end
+    if count==0 then clearRack() return end
     rackLabel.Visible=true
     rackLabel.Text=string.format("AEGIS   %d/%d   %s",ready,count,
         lagging>0 and "RETRYING" or ready<count and "RETURNING" or "IN PLACE")
 end
 
--- Track only the projectile containers used by this place. Never steer incoming parts.
-local threats=setmetatable({},{__mode='k'})
-local handled=setmetatable({},{__mode="k"})
-local counterAt={}
-local nextCheck,dodgeAt=0,0
-local function observe(obj)
-    local bin=obj.Parent
-    local debris=bin and bin.Parent
-    if not debris or debris.Name~="Debris" or debris.Parent~=workspace then return end
-    local bullet=bin.Name=="Projectiles" and obj.Name=="Bullet"
-    if not bullet and not (bin.Name=="Explosives" and
-        (obj.Name=="Rocket" or obj.Name=="Missile" or obj.Name=="Part")) then return end
-    if not threats[obj] and (obj:IsA("BasePart") or obj:IsA("Model")) then
-        threats[obj]={bin=bin,bullet=bullet}
-    end
+-- Connor Vision's active team list. Unknown and neutral teams cannot deploy.
+local teams={["Green Team"]=true,["Desert Team"]=true,["Cave Team"]=true,
+    ["Jungle Team"]=true,["Snow Team"]=true}
+local function team(p)
+    local t=p.Team
+    return not p.Neutral and t and teams[t.Name] and t.Name or nil
 end
-local function source(obj,part)
-    local id,conflict
-    local function add(value)
-        local uid=tonumber(value)
-        if not uid or (id and uid~=id) then conflict=true else id=uid end
-    end
-    local function read(o)
-        local uid=o:GetAttribute("ShooterUserId")
-        if uid~=nil then add(uid) end
-        for _,key in ipairs({"creator","Creator"}) do
-            local c=o:FindFirstChild(key)
-            if c and c:IsA("ObjectValue") and c.Value then
-                local pl=c.Value:IsA("Player") and c.Value or Players:GetPlayerFromCharacter(c.Value)
-                if pl then add(pl.UserId) else conflict=true end
-            end
-        end
-    end
-    read(obj)
-    if obj~=part then read(part) end
-    if not conflict then return id end
+local function opponent(p)
+    local home,away=team(player),team(p)
+    if p==player or p.Parent~=Players or not home or not away or home==away then return end
+    local ch=p.Character
+    local h=ch and ch:FindFirstChildOfClass("Humanoid")
+    if h and h.Health>0 then return ch:FindFirstChild("HumanoidRootPart") end
 end
-local function dodge(now,relative,miss)
-    if now<dodgeAt then return end
-    local axis=relative:Cross(Y)
-    if axis.Magnitude<.1 then axis=forward and forward:Cross(Y) or Vector3.new(1,0,0) end
-    axis=axis.Unit
-    if axis:Dot(miss)>0 then axis=-axis end
-    gui:SetAttribute("EvadeAxis",axis)
-    gui:SetAttribute("EvadeTime",now)
-    gui:SetAttribute("EvadeToken",now)
-    dodgeAt=now+.85
+local flights={}
+local launchAt=0
+local message=label(300,22,.12,50)
+message.Visible=false
+local untilTime=0
+local function notify(text)
+    message.Text=text
+    message.Visible=true
+    untilTime=clock()+2
+    gui.Enabled=true
 end
--- Check a straight flight segment against the Jeep and other occupied slots.
-local function clearPath(start,goal,root)
-    local delta=goal-start
-    local len=delta:Dot(delta)
-    if len<1 then return false end
-    local function near(point,radius)
-        local k=math.clamp((point-start):Dot(delta)/len,0,1)
-        return (start+delta*k-point).Magnitude<radius
-    end
-    if near(root.Position+Y*3,10) then return false end
-    for _,a in pairs(reserve) do
-        if (a.r.Position-start).Magnitude>.01 and near(a.r.Position,5) then return false end
-    end
-    return true
-end
-local function send(root,target,speed,deadline)
-    local chosen,velocity,best=nil,nil,math.huge
-    for i,a in pairs(reserve) do
-        if a.t>=a.finish and eligible(a.r) and (a.r.Position-root.Position-a.dest).Magnitude<2 then
-            local start=a.r.Position
-            local delta=target.Position-start
-            local v=target.AssemblyLinearVelocity
-            local a2=speed*speed-v:Dot(v)
-            local b=delta:Dot(v)
-            local c=delta:Dot(delta)
-            local discriminant=b*b+a2*c
-            local denom=discriminant>=0 and math.sqrt(discriminant)-b or 0
-            local flightTime=denom>.001 and c/denom or math.huge
-            local aim=target.Position+v*math.min(flightTime,deadline)
-            if flightTime<best and flightTime<deadline
-                and clearPath(start,aim,root) then
-                chosen,velocity,best=i,(aim-start).Unit*speed,flightTime
-            end
-        end
-    end
-    if not chosen then return end
-    local r=reserve[chosen].r
-    reserve[chosen]=nil
-    count=count-1
-    own[r]=true
-    command(r,velocity)
-    if count==0 then clearRack(false) end
-    return r,best
-end
-local pending={}
-local burst={}
-local pressureUntil=0
-local function pressure(now,part,diff,rel,eta)
-    local a=threats[part]
-    if a.seen then return end
-    a.seen=true
-    for i=#burst,1,-1 do
-        if now-burst[i]>.8 then table.remove(burst,i) end
-    end
-    table.insert(burst,now)
-    if #burst>=3 or now<pressureUntil or (count<2 and #burst>=2) then
-        local side=rel:Cross(Y)
-        if side.Magnitude<.01 then side=Vector3.new(1,0,0) end
-        side=side.Unit
-        if side:Dot(diff)>0 then side=-side end
-        pressureUntil=now+math.clamp(eta+.32,.95,1.75)
-        gui:SetAttribute("BreakAxis",side)
-        gui:SetAttribute("BreakUntil",pressureUntil)
-    end
-end
--- Launching is not confirmation. Keep watching until the projectile leaves
--- the collision course, disappears, or exhausts its two attempts.
-local function missed(state,part,now)
-    local r=state.interceptor
-    if not r then return false end
-    if not r.Parent or now>=state.due then return true end
-    if now<state.sent+.075 then return false end
-    local gap=part.Position-r.Position
-    local rel=part.AssemblyLinearVelocity-r.AssemblyLinearVelocity
-    local t=-gap:Dot(rel)/math.max(.01,rel:Dot(rel))
-    return t<0 or (gap+rel*t).Magnitude>5
-end
-local function defend()
+local function deploy()
     local root=frame()
-    if not root then
-        if next(pending) then pending={} end
-        if next(handled) then handled=setmetatable({},{__mode="k"}) end
-        if pressureUntil>0 or #burst>0 then
-            burst={} pressureUntil=0 gui:SetAttribute("BreakUntil",0)
-        end
-        return
+    if not root then return end
+    local targets,slots={},{}
+    for _,other in ipairs(Players:GetPlayers()) do
+        local body=opponent(other)
+        if body then table.insert(targets,{p=other,body=body,d=(body.Position-root.Position).Magnitude}) end
     end
+    if #targets==0 then notify("ECLIPSE   NO OPPOSING TEAM IN VIEW") return end
+    table.sort(targets,function(a,b)return a.d<b.d end)
+    for i,a in pairs(reserve) do
+        if not a.order and a.t>=a.finish and eligible(a.r)
+          and (a.r.Position-root.Position-a.dest).Magnitude<2 then table.insert(slots,i) end
+    end
+    if #slots==0 then notify("ECLIPSE   NO READY ROCKETS") return end
+    table.sort(slots)
+    launchAt=math.max(launchAt,clock())
+    for j,i in ipairs(slots) do
+        local a=reserve[i]
+        local t=targets[(j-1)%#targets+1]
+        a.order={p=t.p,body=t.body,at=launchAt}
+        launchAt=launchAt+.14
+    end
+    notify(string.format("ECLIPSE   %d LAUNCHES   %d TARGETS",#slots,math.min(#targets,#slots)))
+end
+-- Look for a clear detour above or around the first obstacle. Keep it until
+-- passed so small changes to the camera or target don't flip the route.
+local function route(a,pos,goal)
+    local function blocked(from,to)
+        local d=to-from
+        if d.Magnitude<.1 then return nil end
+        return workspace:Spherecast(from,2.5,d.Unit*math.min(350,d.Magnitude),a.params)
+    end
+    if a.way and (a.way-pos).Magnitude>4 and not blocked(pos,a.way) then return a.way end
+    local hit=blocked(pos,goal)
+    if not hit then a.way=nil return goal end
+    a.way=nil
+    local dir=(goal-pos).Unit
+    local side=dir:Cross(Y)
+    side=side.Magnitude>.01 and side.Unit or Vector3.new(1,0,0)
+    local before=pos+dir*math.max(0,hit.Distance-15)
+    local best,score=nil,math.huge
+    for _,span in ipairs({26,55,100}) do
+        for _,axis in ipairs({Y,side,-side}) do
+            local point=before+axis*span
+            if not blocked(pos,point) then
+                local nextHit=blocked(point,goal)
+                local cost=(point-pos).Magnitude+(goal-point).Magnitude+(nextHit and 500 or 0)
+                if cost<score then best,score=point,cost end
+            end
+        end
+        if best and not blocked(best,goal) then break end
+    end
+    a.way=best
+    return best
+end
+local function cancelFlights()
+    for r in pairs(flights) do
+        if eligible(r) then command(r,Y*50) end
+        flights[r]=nil
+    end
+    launchAt=0
+end
+local function commandStep(dt)
     local now=clock()
-    if now>=nextCheck then
-        nextCheck=now+.25
-        for _,d in ipairs(workspace:GetChildren()) do
-            if d.Name=="Debris" then
-                for _,f in ipairs(d:GetChildren()) do
-                    if f.Name=="Explosives" or f.Name=="Projectiles" then
-                        for _,obj in ipairs(f:GetChildren()) do observe(obj) end
-                    end
-                end
+    if message.Visible and now>=untilTime then message.Visible=false display() end
+    if not next(flights) and count==0 then return end
+    local root=frame()
+    if not root then cancelFlights() return end
+    for i,a in pairs(reserve) do
+        local order=a.order
+        if order and now>=order.at then
+            local r=a.r
+            a.order=nil
+            if eligible(r) and opponent(order.p)==order.body then
+                local params=RaycastParams.new()
+                params.FilterType=Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances={r,order.p.Character}
+                params.RespectCanCollide=true
+                flights[r]={p=order.p,body=order.body,params=params,start=now,check=0,
+                    vel=root.AssemblyLinearVelocity+Y*55,
+                    side=forward:Cross(Y)*(((i-1)%width-3)*6)}
+                reserve[i]=nil
+                count=count-1
             end
         end
     end
-    local queue={}
-    for obj,a in pairs(threats) do
-        if obj.Parent~=a.bin or not a.bin.Parent or a.bin.Parent.Parent~=workspace or own[obj] then
-            threats[obj]=nil
-            handled[obj]=nil
+    if count==0 and carrier then clearRack() end
+    for r,a in pairs(flights) do
+        local age=now-a.start
+        if not eligible(r) then
+            flights[r]=nil
+        elseif opponent(a.p)~=a.body or age>15 then
+            command(r,Y*50)
+            flights[r]=nil
         else
-            local part=obj:IsA("BasePart") and obj or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true)
-            if part and not part.Anchored and not own[part] and part.AssemblyLinearVelocity.Magnitude>8 then
-                local rel=part.AssemblyLinearVelocity-root.AssemblyLinearVelocity
-                local diff=part.Position-root.Position-Y*3
-                local eta=-diff:Dot(rel)/math.max(.01,rel:Dot(rel))
-                -- A stream aimed at the current location can miss a moving Jeep.
-                -- Keep moving until those rounds pass, without spending rockets on misses.
-                local travel=part.AssemblyLinearVelocity
-                local aimTime=-diff:Dot(travel)/travel:Dot(travel)
-                if not a.bullet and not a.seen and aimTime>0 and aimTime<1.65
-                    and (diff+travel*aimTime).Magnitude<14 then
-                    local who=source(obj,part)
-                    if not who or who~=player.UserId then pressure(now,obj,diff,travel,aimTime) end
+            local pos=r.Position
+            local desired
+            if age<.38 then
+                desired=root.AssemblyLinearVelocity+Y*62+a.side
+            else
+                local goal=a.body.Position
+                if now>=a.check or (a.way and (a.way-pos).Magnitude<4) then
+                    a.check=now+.09
+                    a.blocked=not route(a,pos,goal)
                 end
-                if eta>0 and eta<1.65 then
-                    local miss=diff+rel*eta
-                    if miss.Magnitude<9 then
-                        local uid=source(obj,part)
-                        if not uid or uid~=player.UserId then
-                            if not a.bullet then pressure(now,obj,diff,part.AssemblyLinearVelocity,eta) end
-                            table.insert(queue,{obj=obj,part=part,uid=uid,bullet=a.bullet,eta=eta,rel=rel,miss=miss})
-                        end
-                    end
-                end
-            end
-        end
-    end
-    table.sort(queue,function(a,b)return a.eta<b.eta end)
-    local breaking=now<pressureUntil
-    local urgent=breaking
-    for _,q in ipairs(queue) do
-        local state=handled[q.obj]
-        if not state then
-            state={attempts=0,retry=0}
-            handled[q.obj]=state
-        end
-        if missed(state,q.part,now) then
-            state.interceptor=nil
-            state.failed=true
-        end
-        local defer=breaking and q.eta>.55 and state.attempts==0
-        if not q.bullet and not defer and not state.interceptor and state.attempts<2
-            and q.eta>.14 and now>=state.retry and count>0 then
-            local r,time=send(root,q.part,BOOST,q.eta-.06)
-            state.retry=now+.065
-            if r then
-                state.interceptor=r
-                state.sent=now
-                state.due=now+time+.04
-                state.attempts=state.attempts+1
-            end
-        end
-        if not defer and (q.bullet or state.failed or not state.interceptor or q.eta<.45) then
-            urgent=true
-            dodge(now,q.rel,q.miss)
-        end
-        -- Queue once per confirmed attack. A follow-up during cooldown may
-        -- still get a response if it is fresh when the reserve becomes free.
-        if not q.bullet and q.uid and not state.queued then
-            local pl=Players:GetPlayerByUserId(q.uid)
-            if pl and pl~=player and pl.Character then
-                state.queued=true
-                local old=pending[q.uid]
-                if old and old.char==pl.Character then
-                    old.expires=now+1.1
+                local delta=(a.way or goal)-pos
+                if a.blocked or delta.Magnitude<.05 then
+                    desired=Vector3.zero
                 else
-                    pending[q.uid]={pl=pl,char=pl.Character,at=math.max(now+.36,counterAt[q.uid] or 0),expires=now+1.1}
+                    desired=delta.Unit*(a.way and math.clamp(delta.Magnitude*3,30,105) or CRUISE)
                 end
             end
-        end
-    end
-    for uid,a in pairs(pending) do
-        if now>a.expires or a.pl.Parent~=Players or a.pl.Character~=a.char then
-            pending[uid]=nil
-        elseif not urgent and count>=3 and now>=a.at then
-            local h=a.char:FindFirstChildOfClass("Humanoid")
-            local target=a.char:FindFirstChild("HumanoidRootPart")
-            a.at=now+.1
-            if h and h.Health>0 and target and send(root,target,BOOST,5) then
-                pending[uid]=nil
-                counterAt[uid]=now+1
-                break
-            end
+            a.vel=a.vel:Lerp(desired,1-math.exp(-dt*(a.way and 18 or 11)))
+            command(r,a.vel)
         end
     end
 end
@@ -732,7 +615,6 @@ local function acquire()
     print(string.format("[MissileMode] %d outgoing rockets",#items))
     shot=nil
     for _,a in ipairs(items) do
-        own[a.r]=true
         a.test=a.speed*.72
         command(a.r,a.direction*a.test)
     end
@@ -871,7 +753,6 @@ end
 
 display()
 bind(workspace.DescendantAdded,candidate)
-bind(workspace.DescendantAdded,observe)
 scanFolders(true)
 bind(Input.InputBegan,function(key,processed)
     if key.KeyCode==K.End and (live or watch or shot) then
@@ -881,6 +762,7 @@ bind(Input.InputBegan,function(key,processed)
         return
     end
     if processed or Input:GetFocusedTextBox() then return end
+    if key.KeyCode==K.H and not live then deploy() return end
     if key.KeyCode==K.G then
         local char=player.Character
         local hum=char and char:FindFirstChildOfClass("Humanoid")
@@ -909,12 +791,13 @@ end)
 bind(Input.WindowFocusReleased,function() leave() end)
 bind(Input.TextBoxFocused,function() leave() end)
 bind(game:GetService("GuiService").MenuOpened,function() leave() end)
-bind(player.CharacterRemoving,function() clearRack(true) leave() end)
-bind(Run.PreSimulation,defend)
+bind(player.CharacterRemoving,function() cancelFlights() clearRack() leave() end)
+bind(Run.PreSimulation,commandStep)
 bind(Run.PreSimulation,stepRack)
 bind(Run.PreSimulation,flight)
 bind(Run.PreRender,render)
 bind(gui.Destroying,function()
+    cancelFlights()
     clearRack()
     armed=false
     leave()
