@@ -471,7 +471,7 @@ local function send(root,target,speed,deadline)
     own[r]=true
     command(r,velocity)
     if count==0 then clearRack(false) end
-    return r
+    return r,best
 end
 local pending={}
 local burst={}
@@ -494,10 +494,23 @@ local function pressure(now,part,diff,rel,eta)
         gui:SetAttribute("BreakUntil",pressureUntil)
     end
 end
+-- Launching is not confirmation. Keep watching until the projectile leaves
+-- the collision course, disappears, or exhausts its two attempts.
+local function missed(state,part,now)
+    local r=state.interceptor
+    if not r then return false end
+    if not r.Parent or now>=state.due then return true end
+    if now<state.sent+.075 then return false end
+    local gap=part.Position-r.Position
+    local rel=part.AssemblyLinearVelocity-r.AssemblyLinearVelocity
+    local t=-gap:Dot(rel)/math.max(.01,rel:Dot(rel))
+    return t<0 or (gap+rel*t).Magnitude>5
+end
 local function defend()
     local root=frame()
     if not root then
         if next(pending) then pending={} end
+        if next(handled) then handled=setmetatable({},{__mode="k"}) end
         if pressureUntil>0 or #burst>0 then
             burst={} pressureUntil=0 gui:SetAttribute("BreakUntil",0)
         end
@@ -520,6 +533,7 @@ local function defend()
     for obj,a in pairs(threats) do
         if obj.Parent~=a.bin or not a.bin.Parent or a.bin.Parent.Parent~=workspace or own[obj] then
             threats[obj]=nil
+            handled[obj]=nil
         else
             local part=obj:IsA("BasePart") and obj or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true)
             if part and not part.Anchored and not own[part] and part.AssemblyLinearVelocity.Magnitude>8 then
@@ -552,43 +566,56 @@ local function defend()
     local breaking=now<pressureUntil
     local urgent=breaking
     for _,q in ipairs(queue) do
-        local prev=handled[q.obj]
-        if breaking and not q.bullet and q.eta>.55 then
-            -- Recheck after the sidestep before committing an interceptor.
-        elseif not prev then
-            local r
-            if not q.bullet and q.eta>.14 and count>0 then
-                r=send(root,q.part,BOOST,q.eta-.06)
-            end
+        local state=handled[q.obj]
+        if not state then
+            state={attempts=0,retry=0}
+            handled[q.obj]=state
+        end
+        if missed(state,q.part,now) then
+            state.interceptor=nil
+            state.failed=true
+        end
+        local defer=breaking and q.eta>.55 and state.attempts==0
+        if not q.bullet and not defer and not state.interceptor and state.attempts<2
+            and q.eta>.14 and now>=state.retry and count>0 then
+            local r,time=send(root,q.part,BOOST,q.eta-.06)
+            state.retry=now+.065
             if r then
-                handled[q.obj]=r
-                if q.uid and not pending[q.uid] and now>=(counterAt[q.uid] or 0) then
-                    local pl=Players:GetPlayerByUserId(q.uid)
-                    if pl and pl~=player and pl.Character then
-                        pending[q.uid]={pl=pl,char=pl.Character,at=now+.36}
-                    end
-                end
-            else
-                urgent=true
-                dodge(now,q.rel,q.miss)
-                handled[q.obj]=true
+                state.interceptor=r
+                state.sent=now
+                state.due=now+time+.04
+                state.attempts=state.attempts+1
             end
-        elseif prev==true or not prev.Parent or q.eta<.18 then
+        end
+        if not defer and (q.bullet or state.failed or not state.interceptor or q.eta<.45) then
             urgent=true
             dodge(now,q.rel,q.miss)
-            handled[q.obj]=true
+        end
+        -- Queue once per confirmed attack. A follow-up during cooldown may
+        -- still get a response if it is fresh when the reserve becomes free.
+        if not q.bullet and q.uid and not state.queued then
+            local pl=Players:GetPlayerByUserId(q.uid)
+            if pl and pl~=player and pl.Character then
+                state.queued=true
+                local old=pending[q.uid]
+                if old and old.char==pl.Character then
+                    old.expires=now+1.1
+                else
+                    pending[q.uid]={pl=pl,char=pl.Character,at=math.max(now+.36,counterAt[q.uid] or 0),expires=now+1.1}
+                end
+            end
         end
     end
     for uid,a in pairs(pending) do
-        if now>=a.at then
+        if now>a.expires or a.pl.Parent~=Players or a.pl.Character~=a.char then
             pending[uid]=nil
-            local char=a.char
-            local h=char:FindFirstChildOfClass("Humanoid")
-            local target=char:FindFirstChild("HumanoidRootPart")
-            if not urgent and count>=3 and a.pl.Parent==Players and a.pl.Character==char
-                and h and h.Health>0 and target and now-a.at<.45
-                and send(root,target,BOOST,5) then
-                counterAt[uid]=now+2
+        elseif not urgent and count>=3 and now>=a.at then
+            local h=a.char:FindFirstChildOfClass("Humanoid")
+            local target=a.char:FindFirstChild("HumanoidRootPart")
+            a.at=now+.1
+            if h and h.Health>0 and target and send(root,target,BOOST,5) then
+                pending[uid]=nil
+                counterAt[uid]=now+1
                 break
             end
         end
