@@ -384,7 +384,7 @@ local launchAt=0
 local audits, effects = {}, {}
 local function observeVolley(kind,items)
     local batch={kind=kind,session=kind=="RC" and live or nil,total=#items,tracked={},started=0,moved=0,still=0,
-        removed=0,hidden=0,visibleFX=0,hiddenFX=0}
+        removed=0,hidden=0,visibleFX=0,hiddenFX=0,reasons={},late=0}
     for _,entry in ipairs(items) do
         local a=kind=="H" and reserve[entry] or entry
         local r=a.r
@@ -417,7 +417,16 @@ local function sampleLocalView()
     while effects[1] and now-effects[1].time>1.25 do table.remove(effects,1) end
     for batch in pairs(audits) do
         for r,s in pairs(batch.tracked) do
-            if s.ended then
+            if s.released and not s.ended then
+                if not r:IsDescendantOf(workspace) then
+                    batch.removed=batch.removed+1
+                    batch.late=batch.late+1
+                    s.ended=now
+                else
+                    s.last=r.Position
+                    if now-s.released>=2 then s.ended=now end
+                end
+            elseif s.ended then
                 if now-s.ended>=.45 then
                     if s.started then finishSample(batch,s) end
                     batch.tracked[r]=nil
@@ -429,6 +438,7 @@ local function sampleLocalView()
                     or batch.kind=="RC" and live==batch.session
                 if present and active then
                     local pos=r.Position
+                    if batch.kind=="H" then s.flight=flights[r] end
                     if not s.started then
                         s.started=true
                         s.sampleAt=now
@@ -452,13 +462,29 @@ local function sampleLocalView()
                     end
                     s.last=pos
                 elseif not present or batch.kind=="RC" or s.started or not slot or slot.r~=r or not slot.order then
-                    s.ended=now
-                    if not present then batch.removed=batch.removed+1 end
+                    if batch.kind=="H" then
+                        local reason=s.flight and s.flight.endReason
+                        reason=reason or (not present and "removed" or not s.started and "not launched" or "control ended")
+                        batch.reasons[reason]=(batch.reasons[reason] or 0)+1
+                    end
+                    if batch.kind=="H" and present and s.started then
+                        s.released=now
+                        s.last=r.Position
+                    else
+                        s.ended=now
+                        if not present then batch.removed=batch.removed+1 end
+                    end
                 end
             end
         end
         if not next(batch.tracked) then
             local stall=batch.kind=="H" and (" | paused motion "..batch.still) or ""
+            if batch.kind=="H" then
+                local summary={}
+                for why,n in pairs(batch.reasons) do table.insert(summary,why.."="..n) end
+                table.sort(summary)
+                stall=stall.." | "..table.concat(summary,", ").." | late removals "..batch.late
+            end
             print(string.format("[Eclipse/local] %s | active %d/%d | moved %d%s | removed %d | transparent %d | endpoints near Explosion (enabled/hidden) %d/%d",
                 batch.kind,batch.started,batch.total,batch.moved,stall,batch.removed,batch.hidden,batch.visibleFX,batch.hiddenFX))
             audits[batch]=nil
@@ -533,6 +559,7 @@ end
 local function cancelFlights()
     for r in pairs(flights) do
         if eligible(r) then command(r,Y*50) end
+        flights[r].endReason="Eclipse ended"
         flights[r]=nil
     end
     launchAt=0
@@ -565,8 +592,10 @@ local function commandStep(dt)
     for r,a in pairs(flights) do
         local age=now-a.start
         if not eligible(r) then
+            a.endReason=r:IsDescendantOf(workspace) and "part changed" or "removed"
             flights[r]=nil
         elseif opponent(a.p)~=a.body or age>15 then
+            a.endReason=age>15 and "timeout" or "target unavailable"
             command(r,Y*50)
             flights[r]=nil
         else
