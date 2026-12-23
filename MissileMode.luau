@@ -56,7 +56,7 @@ legend.TextSize = 13
 legend.Text = "U BOOST   K SLOW   L HOLD   END EXIT"
 
 
-local badge = label(180,22,.12,0)
+local badge = label(226,22,.12,0)
 badge.Text = "G   MISSILE MODE ON"
 local function jeepCamera()
     local taxi=guiRoot:FindFirstChild("MetersRunning")
@@ -175,6 +175,11 @@ local function matches(a)
     a.core=lateral<=12
     return true
 end
+local probe
+local function eclipse()
+    local taxi=guiRoot:FindFirstChild("MetersRunning")
+    return taxi and taxi:GetAttribute("EclipseActive")==true
+end
 local function leave(reason)
     local s = live
     live,watch,shot = nil,nil,nil
@@ -216,6 +221,63 @@ local function center(items)
     local total = Vector3.zero
     for _,a in ipairs(items) do total = total+a.r.Position end
     return total*(1/#items)
+end
+
+-- One bounded movement check after leaving a held flight. No camera or targeting.
+local function finishProbe(cancel)
+    local p=probe
+    if not p then return end
+    probe=nil
+    local passed=0
+    for _,a in ipairs(p.items) do
+        if a.started and eligible(a.r) then
+            local errorPos=(a.r.Position-a.origin).Magnitude
+            if errorPos<10 then command(a.r,Vector3.zero) end
+            if not cancel and a.raised and errorPos<.6 then passed=passed+1 end
+        end
+    end
+    local result=cancel and "CANCELLED" or string.format("%d/%d RETURNED",passed,p.total)
+    badge.Text="AEGIS  "..result
+    print("[AEGIS] "..result)
+end
+local function beginProbe(s)
+    local p={items={},total=#s.items,time=0}
+    for _,a in ipairs(s.items) do
+        if eligible(a.r) then
+            table.insert(p.items,{r=a.r,origin=a.r.Position})
+            command(a.r,Vector3.zero)
+        end
+    end
+    probe=p
+    badge.Text="AEGIS  CHECKING"
+end
+local function stepProbe(dt)
+    local p=probe
+    if not p then return end
+    if not armed or not eclipse() or not pilot() or live or watch or shot or dt>.2 then
+        finishProbe(true)
+        return
+    end
+    p.time=p.time+dt
+    -- Allow the volley to coast untouched first, then lift together and return.
+    if p.time<.4 then return end
+    for _,a in ipairs(p.items) do
+        if not a.failed then
+            local r=a.r
+            if not eligible(r) or (r.Position-a.origin).Magnitude>(a.started and 10 or .75) then
+                a.failed=true
+                a.started=false
+            else
+                a.started=true
+                local top=a.origin+Y*6
+                if p.time<1.2 and (top-r.Position).Magnitude<.6 then a.raised=true end
+                local goal=p.time<1.2 and top or a.origin
+                local delta=goal-r.Position
+                command(r,delta*math.min(10,.85/dt,16/math.max(.001,delta.Magnitude)))
+            end
+        end
+    end
+    if p.time>=2.1 then finishProbe(false) end
 end
 
 local function acquire()
@@ -456,12 +518,20 @@ display()
 bind(workspace.DescendantAdded,candidate)
 scanFolders(true)
 bind(Input.InputBegan,function(key,processed)
-    if key.KeyCode==K.End and (live or watch or shot) then leave() return end
+    if key.KeyCode==K.End and (live or watch or shot or probe) then
+        local s=live
+        finishProbe(true)
+        leave()
+        if s and s.paused and eclipse() then beginProbe(s) end
+        return
+    end
     if processed or Input:GetFocusedTextBox() then return end
     if key.KeyCode==K.G then
         local char=player.Character
         local hum=char and char:FindFirstChildOfClass("Humanoid")
         if hum and hum.SeatPart and not live then return end
+        finishProbe(true)
+        badge.Text="G   MISSILE MODE ON"
         armed=not armed
         recent={}
         if armed then scanFolders(true) display() else leave() end
@@ -474,16 +544,20 @@ bind(Input.InputBegan,function(key,processed)
             live.hold=center(live.items)
         end
     elseif key.UserInputType==Enum.UserInputType.MouseButton1 then
+        finishProbe(true)
+        badge.Text="G   MISSILE MODE ON"
         markShot()
     end
 end)
-bind(Input.WindowFocusReleased,function() leave() end)
-bind(Input.TextBoxFocused,function() leave() end)
-bind(game:GetService("GuiService").MenuOpened,function() leave() end)
-bind(player.CharacterRemoving,function() leave() end)
+bind(Input.WindowFocusReleased,function() finishProbe(true) leave() end)
+bind(Input.TextBoxFocused,function() finishProbe(true) leave() end)
+bind(game:GetService("GuiService").MenuOpened,function() finishProbe(true) leave() end)
+bind(player.CharacterRemoving,function() finishProbe(true) leave() end)
+bind(Run.PreSimulation,stepProbe)
 bind(Run.PreSimulation,flight)
 bind(Run.PreRender,render)
 bind(gui.Destroying,function()
+    finishProbe(true)
     armed=false
     leave()
     for _,connection in ipairs(hooks) do connection:Disconnect() end
