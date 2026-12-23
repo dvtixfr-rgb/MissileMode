@@ -457,10 +457,33 @@ local function send(root,target,speed,deadline)
     return r
 end
 local pending={}
+local burst={}
+local pressureUntil=0
+local function pressure(now,part,diff,rel,eta)
+    local a=threats[part]
+    if a.seen then return end
+    a.seen=true
+    for i=#burst,1,-1 do
+        if now-burst[i]>.8 then table.remove(burst,i) end
+    end
+    table.insert(burst,now)
+    if #burst>=3 or now<pressureUntil or (count<2 and #burst>=2) then
+        local side=rel:Cross(Y)
+        if side.Magnitude<.01 then side=Vector3.new(1,0,0) end
+        side=side.Unit
+        if side:Dot(diff)>0 then side=-side end
+        pressureUntil=now+math.clamp(eta+.32,.95,1.75)
+        gui:SetAttribute("BreakAxis",side)
+        gui:SetAttribute("BreakUntil",pressureUntil)
+    end
+end
 local function defend()
     local root=frame()
     if not root then
         if next(pending) then pending={} end
+        if pressureUntil>0 or #burst>0 then
+            burst={} pressureUntil=0 gui:SetAttribute("BreakUntil",0)
+        end
         return
     end
     local now=clock()
@@ -486,11 +509,21 @@ local function defend()
                 local rel=part.AssemblyLinearVelocity-root.AssemblyLinearVelocity
                 local diff=part.Position-root.Position-Y*3
                 local eta=-diff:Dot(rel)/math.max(.01,rel:Dot(rel))
+                -- A stream aimed at the current location can miss a moving Jeep.
+                -- Keep moving until those rounds pass, without spending rockets on misses.
+                local travel=part.AssemblyLinearVelocity
+                local aimTime=-diff:Dot(travel)/travel:Dot(travel)
+                if not a.bullet and not a.seen and aimTime>0 and aimTime<1.65
+                    and (diff+travel*aimTime).Magnitude<14 then
+                    local who=source(obj,part)
+                    if not who or who~=player.UserId then pressure(now,obj,diff,travel,aimTime) end
+                end
                 if eta>0 and eta<1.65 then
                     local miss=diff+rel*eta
                     if miss.Magnitude<9 then
                         local uid=source(obj,part)
                         if not uid or uid~=player.UserId then
+                            if not a.bullet then pressure(now,obj,diff,part.AssemblyLinearVelocity,eta) end
                             table.insert(queue,{obj=obj,part=part,uid=uid,bullet=a.bullet,eta=eta,rel=rel,miss=miss})
                         end
                     end
@@ -499,10 +532,13 @@ local function defend()
         end
     end
     table.sort(queue,function(a,b)return a.eta<b.eta end)
-    local urgent=false
+    local breaking=now<pressureUntil
+    local urgent=breaking
     for _,q in ipairs(queue) do
         local prev=handled[q.obj]
-        if not prev then
+        if breaking and not q.bullet and q.eta>.55 then
+            -- Recheck after the sidestep before committing an interceptor.
+        elseif not prev then
             local r
             if not q.bullet and q.eta>.14 and count>0 then
                 r=send(root,q.part,BOOST,q.eta-.06)
@@ -512,7 +548,7 @@ local function defend()
                 if q.uid and not pending[q.uid] and now>=(counterAt[q.uid] or 0) then
                     local pl=Players:GetPlayerByUserId(q.uid)
                     if pl and pl~=player and pl.Character then
-                        pending[q.uid]={pl=pl,char=pl.Character,at=now+.22}
+                        pending[q.uid]={pl=pl,char=pl.Character,at=now+.36}
                     end
                 end
             else
@@ -520,7 +556,7 @@ local function defend()
                 dodge(now,q.rel,q.miss)
                 handled[q.obj]=true
             end
-        elseif prev~=true and (not prev.Parent or q.eta<.18) then
+        elseif prev==true or not prev.Parent or q.eta<.18 then
             urgent=true
             dodge(now,q.rel,q.miss)
             handled[q.obj]=true
