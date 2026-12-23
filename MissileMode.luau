@@ -256,10 +256,14 @@ local function center(items)
     return total*(1/#items)
 end
 
--- Never transfer the reserve to a character or another Jeep.
+-- Cancellation must never launch a part or redirect it to a new player.
+-- Stop local motion once, then leave disposal to the original game.
+local function stopReleasedPart(r)
+    if eligible(r) then command(r,Vector3.zero) end
+end
 local function clearRack()
     for i,a in pairs(reserve) do
-        if eligible(a.r) then command(a.r,Y*50) end
+        stopReleasedPart(a.r)
         reserve[i]=nil
     end
     count,carrier,forward=0,nil,nil
@@ -502,12 +506,18 @@ end
 local function deploy()
     local root=frame()
     if not root then return end
+    -- Repeated H presses must not stack orders for the same player.
+    local busy={}
+    for _,a in pairs(reserve) do
+        if a.order then busy[a.order.p]=true end
+    end
+    for _,a in pairs(flights) do busy[a.p]=true end
     local targets,slots={},{}
     for _,other in ipairs(Players:GetPlayers()) do
         local body=opponent(other)
-        if body then table.insert(targets,{p=other,body=body,d=(body.Position-root.Position).Magnitude}) end
+        if body and not busy[other] then table.insert(targets,{p=other,body=body,d=(body.Position-root.Position).Magnitude}) end
     end
-    if #targets==0 then notify("ECLIPSE   NO OPPOSING TEAM IN VIEW") return end
+    if #targets==0 then notify("ECLIPSE   NO NEW TARGETS") return end
     table.sort(targets,function(a,b)return a.d<b.d end)
     for i,a in pairs(reserve) do
         if not a.order and a.t>=a.finish and eligible(a.r)
@@ -515,10 +525,11 @@ local function deploy()
     end
     if #slots==0 then notify("ECLIPSE   NO READY ROCKETS") return end
     table.sort(slots)
+    while #slots>#targets do table.remove(slots) end
     launchAt=math.max(launchAt,clock())
     for j,i in ipairs(slots) do
         local a=reserve[i]
-        local t=targets[(j-1)%#targets+1]
+        local t=targets[j]
         a.order={p=t.p,body=t.body,at=launchAt}
         launchAt=launchAt+.14
     end
@@ -558,7 +569,7 @@ local function route(a,pos,goal)
 end
 local function cancelFlights()
     for r in pairs(flights) do
-        if eligible(r) then command(r,Y*50) end
+        stopReleasedPart(r)
         flights[r].endReason="Eclipse ended"
         flights[r]=nil
     end
@@ -572,10 +583,12 @@ local function commandStep(dt)
     if not root then cancelFlights() return end
     for i,a in pairs(reserve) do
         local order=a.order
-        if order and now>=order.at then
+        if order and opponent(order.p)~=order.body then
+            a.order=nil
+        elseif order and now>=order.at then
             local r=a.r
             a.order=nil
-            if eligible(r) and opponent(order.p)==order.body then
+            if eligible(r) then
                 local params=RaycastParams.new()
                 params.FilterType=Enum.RaycastFilterType.Exclude
                 params.FilterDescendantsInstances={r,order.p.Character}
@@ -596,7 +609,7 @@ local function commandStep(dt)
             flights[r]=nil
         elseif opponent(a.p)~=a.body or age>15 then
             a.endReason=age>15 and "timeout" or "target unavailable"
-            command(r,Y*50)
+            stopReleasedPart(r)
             flights[r]=nil
         else
             local pos=r.Position
