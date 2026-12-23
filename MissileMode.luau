@@ -102,7 +102,7 @@ end
 local function eclipse()
     local taxi=guiRoot:FindFirstChild("MetersRunning")
     if taxi and taxi:GetAttribute("EclipseActive")==true then
-        return taxi:GetAttribute("EclipsePosition"),taxi:GetAttribute("EclipseVelocity"),taxi:GetAttribute("EclipseHeading")
+        return true
     end
 end
 local known = setmetatable({}, {__mode="k"})
@@ -185,8 +185,12 @@ local function matches(a)
     a.core=lateral<=12
     return true
 end
-local gap=6
-local rackAxis
+local radius,height,spin=18,14,2*math.pi/12
+local phase=0
+local function radial(slot,angle)
+    local a=angle+(slot-1)*2*math.pi/7
+    return Vector3.new(math.cos(a)*radius,height,math.sin(a)*radius)
+end
 local rackLabel=label(226,22,.12,25)
 rackLabel.Visible=false
 local function leave(reason)
@@ -241,16 +245,12 @@ local function drop(i)
 end
 local function clearRack()
     for i=1,7 do if reserve[i] then drop(i) end end
-    rackAxis=nil
-    gap=6
+    phase=0
     rackLabel.Visible=false
     display()
 end
 local function storeFlight(s)
-    local p,_,axis=eclipse()
-    if not p or not axis then return end
-    rackAxis=rackAxis or axis
-    local right=rackAxis:Cross(Y)
+    if not eclipse() then return end
     local incoming={}
     for _,a in ipairs(s.items) do
         if eligible(a.r) then
@@ -258,40 +258,41 @@ local function storeFlight(s)
             table.insert(incoming,a.r)
         end
     end
-    table.sort(incoming,function(a,b) return (a.Position-b.Position):Dot(right)<0 end)
-    local slots={}
-    for _,i in ipairs({4,3,5,2,6,1,7}) do
-        if #slots>=#incoming then break end
-        if not reserve[i] then table.insert(slots,i) end
+    -- Free slots are spaced out for small volleys. Never renumber survivors.
+    for _,i in ipairs({1,4,6,2,5,7,3}) do
+        if #incoming==0 then break end
+        if not reserve[i] then
+            local r=table.remove(incoming)
+            reserve[i]={r=r,stage=1,stall=0}
+            count=count+1
+        end
     end
-    table.sort(slots)
-    gap=math.max(gap,s.gap)
-    for j,i in ipairs(slots) do
-        local r=incoming[j]
-        reserve[i]={r=r,stage=1,stall=0}
-        count=count+1
-    end
-    if #slots<#incoming then print("[AEGIS] Rack full. Extra rockets left in place.") end
+    if #incoming>0 then print("[AEGIS] Rack full. Extra rockets left in place.") end
 end
 local function stepRack(dt)
     if count==0 then return end
-    local p,v,axis=eclipse()
-    if not p or not v or not axis or not pilot() then clearRack() return end
+    local person=pilot()
+    if not person then clearRack() return end
+    local taxi=guiRoot:FindFirstChild("MetersRunning")
+    local p,v=person.Position,person.AssemblyLinearVelocity
+    local link=taxi and taxi:FindFirstChild("EclipseRackRoot")
+    local root=link and link.Value
+    if root and root.Parent then
+        p,v=root.Position,root.AssemblyLinearVelocity
+    end
     dt=math.clamp(dt,.001,.1)
-    local yaw=math.clamp(math.atan2(rackAxis:Cross(axis).Y,rackAxis:Dot(axis)),-dt*1.8,dt*1.8)
-    rackAxis=(rackAxis*math.cos(yaw)+Y:Cross(rackAxis)*math.sin(yaw)).Unit
-    local right=rackAxis:Cross(Y)
+    local nextPhase=(phase+dt*spin)%(2*math.pi)
     local ready,lagging=0,0
     for i,a in pairs(reserve) do
         local r=a.r
         if not eligible(r) then
             drop(i)
         else
-            local offset=right*((i-4)*gap)-rackAxis*19
-            local target=p+offset+Y*14
+            local offset=radial(i,phase)
+            local target=p+offset
             local pos=r.Position
             local flatError=target-pos-Y*(target.Y-pos.Y)
-            local feed=v+Y:Cross(offset)*(yaw/dt)
+            local feed=v+(radial(i,nextPhase)-offset)*(1/dt)
             -- Approach above the rack, then descend vertically into the assigned lane.
             if a.stage==3 and flatError.Magnitude>30 then a.stage=1 end
             if a.stage==1 and pos.Y>=p.Y+31 then a.stage=2 end
@@ -324,6 +325,7 @@ local function stepRack(dt)
             command(r,feed+delta*math.min(17,.88/dt,speed/math.max(.001,d)))
         end
     end
+    phase=nextPhase
     if count==0 then clearRack() return end
     rackLabel.Visible=true
     rackLabel.Text=string.format("AEGIS   %d/7   %s",ready,
