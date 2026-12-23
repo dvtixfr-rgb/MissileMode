@@ -168,6 +168,7 @@ local function markShot()
         right=cam.CFrame.RightVector,items={},seen=0,nextScan=0,branches=0,peak=0}
 end
 local reserve={}
+local own=setmetatable({},{__mode="k"})
 local function matches(a)
     local r = a.r
     for _,a in pairs(reserve) do if a.r==r then return false end end
@@ -362,6 +363,185 @@ local function stepRack(dt)
         lagging>0 and "RETRYING" or ready<count and "RETURNING" or "IN PLACE")
 end
 
+-- Track only the projectile containers used by this place. Never steer incoming parts.
+local threats=setmetatable({},{__mode='k'})
+local handled=setmetatable({},{__mode="k"})
+local counterAt={}
+local nextCheck,dodgeAt=0,0
+local function observe(obj)
+    local bin=obj.Parent
+    local debris=bin and bin.Parent
+    if not debris or debris.Name~="Debris" or debris.Parent~=workspace then return end
+    local bullet=bin.Name=="Projectiles" and obj.Name=="Bullet"
+    if not bullet and not (bin.Name=="Explosives" and
+        (obj.Name=="Rocket" or obj.Name=="Missile" or obj.Name=="Part")) then return end
+    if not threats[obj] and (obj:IsA("BasePart") or obj:IsA("Model")) then
+        threats[obj]={bin=bin,bullet=bullet}
+    end
+end
+local function source(obj,part)
+    local id,conflict
+    local function add(value)
+        local uid=tonumber(value)
+        if not uid or (id and uid~=id) then conflict=true else id=uid end
+    end
+    local function read(o)
+        local uid=o:GetAttribute("ShooterUserId")
+        if uid~=nil then add(uid) end
+        for _,key in ipairs({"creator","Creator"}) do
+            local c=o:FindFirstChild(key)
+            if c and c:IsA("ObjectValue") and c.Value then
+                local pl=c.Value:IsA("Player") and c.Value or Players:GetPlayerFromCharacter(c.Value)
+                if pl then add(pl.UserId) else conflict=true end
+            end
+        end
+    end
+    read(obj)
+    if obj~=part then read(part) end
+    if not conflict then return id end
+end
+local function dodge(now,relative,miss)
+    if now<dodgeAt then return end
+    local axis=relative:Cross(Y)
+    if axis.Magnitude<.1 then axis=forward and forward:Cross(Y) or Vector3.new(1,0,0) end
+    axis=axis.Unit
+    if axis:Dot(miss)>0 then axis=-axis end
+    gui:SetAttribute("EvadeAxis",axis)
+    gui:SetAttribute("EvadeTime",now)
+    gui:SetAttribute("EvadeToken",now)
+    dodgeAt=now+.85
+end
+-- Check a straight flight segment against the Jeep and other occupied slots.
+local function clearPath(start,goal,root)
+    local delta=goal-start
+    local len=delta:Dot(delta)
+    if len<1 then return false end
+    local function near(point,radius)
+        local k=math.clamp((point-start):Dot(delta)/len,0,1)
+        return (start+delta*k-point).Magnitude<radius
+    end
+    if near(root.Position+Y*3,10) then return false end
+    for _,a in pairs(reserve) do
+        if (a.r.Position-start).Magnitude>.01 and near(a.r.Position,5) then return false end
+    end
+    return true
+end
+local function send(root,target,speed,deadline)
+    local chosen,velocity,best=nil,nil,math.huge
+    for i=1,7 do
+        local a=reserve[i]
+        if a and eligible(a.r) and (a.r.Position-root.Position-a.dest).Magnitude<2 then
+            local start=a.r.Position
+            local delta=target.Position-start
+            local v=target.AssemblyLinearVelocity
+            local a2=speed*speed-v:Dot(v)
+            local b=delta:Dot(v)
+            local c=delta:Dot(delta)
+            local discriminant=b*b+a2*c
+            local denom=discriminant>=0 and math.sqrt(discriminant)-b or 0
+            local flightTime=denom>.001 and c/denom or math.huge
+            local aim=target.Position+v*math.min(flightTime,deadline)
+            if flightTime<best and flightTime<deadline
+                and clearPath(start,aim,root) then
+                chosen,velocity,best=i,(aim-start).Unit*speed,flightTime
+            end
+        end
+    end
+    if not chosen then return end
+    local r=reserve[chosen].r
+    reserve[chosen]=nil
+    count=count-1
+    own[r]=true
+    command(r,velocity)
+    if count==0 then clearRack(false) end
+    return r
+end
+local pending={}
+local function defend()
+    local root=frame()
+    if not root then
+        if next(pending) then pending={} end
+        return
+    end
+    local now=clock()
+    if now>=nextCheck then
+        nextCheck=now+.25
+        for _,d in ipairs(workspace:GetChildren()) do
+            if d.Name=="Debris" then
+                for _,f in ipairs(d:GetChildren()) do
+                    if f.Name=="Explosives" or f.Name=="Projectiles" then
+                        for _,obj in ipairs(f:GetChildren()) do observe(obj) end
+                    end
+                end
+            end
+        end
+    end
+    local queue={}
+    for obj,a in pairs(threats) do
+        if obj.Parent~=a.bin or not a.bin.Parent or a.bin.Parent.Parent~=workspace or own[obj] then
+            threats[obj]=nil
+        else
+            local part=obj:IsA("BasePart") and obj or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true)
+            if part and not part.Anchored and not own[part] and part.AssemblyLinearVelocity.Magnitude>8 then
+                local rel=part.AssemblyLinearVelocity-root.AssemblyLinearVelocity
+                local diff=part.Position-root.Position-Y*3
+                local eta=-diff:Dot(rel)/math.max(.01,rel:Dot(rel))
+                if eta>0 and eta<1.65 then
+                    local miss=diff+rel*eta
+                    if miss.Magnitude<9 then
+                        local uid=source(obj,part)
+                        if not uid or uid~=player.UserId then
+                            table.insert(queue,{obj=obj,part=part,uid=uid,bullet=a.bullet,eta=eta,rel=rel,miss=miss})
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(queue,function(a,b)return a.eta<b.eta end)
+    local urgent=false
+    for _,q in ipairs(queue) do
+        local prev=handled[q.obj]
+        if not prev then
+            local r
+            if not q.bullet and q.eta>.14 and count>0 then
+                r=send(root,q.part,BOOST,q.eta-.06)
+            end
+            if r then
+                handled[q.obj]=r
+                if q.uid and not pending[q.uid] and now>=(counterAt[q.uid] or 0) then
+                    local pl=Players:GetPlayerByUserId(q.uid)
+                    if pl and pl~=player and pl.Character then
+                        pending[q.uid]={pl=pl,char=pl.Character,at=now+.22}
+                    end
+                end
+            else
+                urgent=true
+                dodge(now,q.rel,q.miss)
+                handled[q.obj]=true
+            end
+        elseif prev~=true and (not prev.Parent or q.eta<.18) then
+            urgent=true
+            dodge(now,q.rel,q.miss)
+            handled[q.obj]=true
+        end
+    end
+    for uid,a in pairs(pending) do
+        if now>=a.at then
+            pending[uid]=nil
+            local char=a.char
+            local h=char:FindFirstChildOfClass("Humanoid")
+            local target=char:FindFirstChild("HumanoidRootPart")
+            if not urgent and count>=3 and a.pl.Parent==Players and a.pl.Character==char
+                and h and h.Health>0 and target and now-a.at<.45
+                and send(root,target,BOOST,5) then
+                counterAt[uid]=now+2
+                break
+            end
+        end
+    end
+end
+
 local function acquire()
     if watch then
         local w=watch
@@ -477,6 +657,7 @@ local function acquire()
     print(string.format("[MissileMode] %d outgoing rockets",#items))
     shot=nil
     for _,a in ipairs(items) do
+        own[a.r]=true
         a.test=a.speed*.72
         command(a.r,a.direction*a.test)
     end
@@ -615,6 +796,7 @@ end
 
 display()
 bind(workspace.DescendantAdded,candidate)
+bind(workspace.DescendantAdded,observe)
 scanFolders(true)
 bind(Input.InputBegan,function(key,processed)
     if key.KeyCode==K.End and (live or watch or shot) then
@@ -653,6 +835,7 @@ bind(Input.WindowFocusReleased,function() leave() end)
 bind(Input.TextBoxFocused,function() leave() end)
 bind(game:GetService("GuiService").MenuOpened,function() leave() end)
 bind(player.CharacterRemoving,function() clearRack(true) leave() end)
+bind(Run.PreSimulation,defend)
 bind(Run.PreSimulation,stepRack)
 bind(Run.PreSimulation,flight)
 bind(Run.PreRender,render)
