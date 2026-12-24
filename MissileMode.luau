@@ -12,7 +12,7 @@ local CRUISE, BOOST, SLOW = 135, 400, 45
 local SENSITIVITY = .0032
 local MAX_PITCH = math.rad(87)
 local NAME = "MissileModeLocal"
-local VERSION="2.1.0"
+local VERSION="2.2.0"
 if shared.ApogeeMissile then shared.ApogeeMissile() end
 local armed = false
 local clock = os.clock
@@ -60,7 +60,7 @@ legend.Text = "R LOCK  U BOOST  K SLOW  L HOLD  [ ] GAP   END EXIT"
 
 
 local badge = label(226,22,.12,0)
-badge.Text = "G   MISSILE  2.1.0"
+badge.Text = "G   MISSILE  2.2.0"
 local function jeepCamera()
     local taxi=guiRoot:FindFirstChild("MetersRunning")
     return taxi and taxi:GetAttribute("JeepCamera")==true
@@ -179,14 +179,21 @@ local function matches(a)
     a.core=lateral<=12
     return true
 end
+local function releaseDetached(s)
+    local a=s.detached
+    s.detached=nil
+    if a and eligible(a.r) then a.r.AssemblyAngularVelocity=Vector3.zero end
+end
+
 local function leave(reason)
     local s = live
     live,watch,shot = nil,nil,nil
     sight.Text="+"
     sight.TextColor3=Color3.fromRGB(237,255,245)
-    badge.Text="G   MISSILE  2.1.0"
+    badge.Text="G   MISSILE  2.2.0"
     display()
     if s then
+        releaseDetached(s)
         for _,a in ipairs(s.items) do
             if eligible(a.r) then a.r.AssemblyAngularVelocity=Vector3.zero end
         end
@@ -347,6 +354,16 @@ local function smooth(t)
     t=math.clamp(t,0,1)
     return t*t*(3-2*t)
 end
+local function regroup(s)
+    -- Never reorder survivors: closing a hole should not cross two paths.
+    s.center=center(s.items)
+    if s.paused then s.hold=s.center end
+    s.r=s.items[math.ceil(#s.items/2)].r
+    for _,a in ipairs(s.items) do a.startOffset=a.r.Position-s.center end
+    s.morph=0
+    s.updateAt=0
+end
+
 local function prune(s,dt)
     local n=#s.items
     for i=n,1,-1 do
@@ -361,15 +378,146 @@ local function prune(s,dt)
     if #s.items==0 then leave("Volley ended.") return false end
     if #s.items~=n then
         print(string.format("[MissileMode] In flight: %d -> %d",n,#s.items))
-        -- Never reorder survivors: closing a hole should not cross two paths.
-        s.center=center(s.items)
-        if s.paused then s.hold=s.center end
-        s.r=s.items[math.ceil(#s.items/2)].r
-        for _,a in ipairs(s.items) do a.startOffset=a.r.Position-s.center end
-        s.morph=0
-        s.updateAt=0
+        regroup(s)
     end
     return true
+end
+
+-- One explicit selection per R press. Never transfer a lock to a respawn.
+local function opponent(other)
+    if other==player or other.Parent~=Players then return end
+    if player.Team and other.Team==player.Team and not player.Neutral and not other.Neutral then return end
+    local ch=other.Character
+    if not ch or not ch:IsDescendantOf(workspace) then return end
+    local hum=ch:FindFirstChildOfClass("Humanoid")
+    local root=ch:FindFirstChild("HumanoidRootPart")
+    if hum and hum.Health>0 and root then return root end
+end
+
+local helicopters={SmallHelicopter=true,BigHelicopter=true,VipHelicopter=true,VIPHelicopter=true,Helicopter=true}
+local function aircraft(root)
+    local h=root.Parent:FindFirstChildOfClass("Humanoid")
+    local node=h and h.SeatPart
+    while node and node~=workspace do
+        if helicopters[node.Name] and node:IsA("Model") then return node end
+        node=node.Parent
+    end
+end
+
+-- Ignore only the current occupant's airframe. Cast the entire ray so
+-- walls between a rotor and the actual passenger still block selection.
+local function visible(origin,root,params)
+    local heli=aircraft(root)
+    local original=params.FilterDescendantsInstances
+    if heli then
+        local list={heli}
+        for _,obj in ipairs(original) do table.insert(list,obj) end
+        params.FilterDescendantsInstances=list
+    end
+    local hit=workspace:Raycast(origin,root.Position-origin,params)
+    if heli then params.FilterDescendantsInstances=original end
+    return not hit or hit.Instance:IsDescendantOf(root.Parent)
+end
+
+local function unlock(s,message)
+    if s.detached then releaseDetached(s)
+    else s.yaw,s.pitch=s.heading,s.elevation end
+    s.lock=nil
+    sight.Text="+"
+    sight.TextColor3=Color3.fromRGB(237,255,245)
+    badge.Visible=true
+    badge.Text=message
+    s.noticeUntil=clock()+.85
+end
+
+local function toggleLock(s)
+    if s.lock then return unlock(s,"MANUAL") end
+    local origin=s.cam.CFrame.Position
+    local params=RaycastParams.new()
+    local exclude={player.Character}
+    for _,a in ipairs(s.items) do table.insert(exclude,a.r) end
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances=exclude
+    local best=math.cos(math.rad(7))
+    local chosen
+    for _,other in ipairs(Players:GetPlayers()) do
+        local root=opponent(other)
+        if root then
+            local delta=root.Position-origin
+            local score=delta.Magnitude>.1 and delta.Unit:Dot(s.dir) or -1
+            if score>best and visible(origin,root,params) then
+                best=score
+                chosen={player=other,root=root,params=params}
+            end
+        end
+    end
+    if not chosen then return unlock(s,"NO VISIBLE TARGET") end
+    if #s.items>1 then
+        local index=math.ceil(#s.items/2)
+        local a=s.items[index]
+        if not eligible(a.r) or not visible(a.r.Position,chosen.root,params) then
+            return unlock(s,"LAUNCH BLOCKED")
+        end
+        a.course=s.dir
+        a.expected=nil
+        a.lost=0
+        s.detached=table.remove(s.items,index)
+        s.paused=true
+        s.speed=0
+        regroup(s)
+    end
+    s.lock=chosen
+    badge.Visible=true
+    badge.Text=(s.detached and "1 OUT  @" or "LOCK  @")..chosen.player.Name
+    sight.Text="◇"
+    sight.TextColor3=Color3.fromRGB(255,201,95)
+end
+
+local function guide(s,origin)
+    local lock=s.lock
+    local root=opponent(lock.player)
+    if root~=lock.root or not visible(origin,root,lock.params) then
+        return unlock(s,"LOCK LOST")
+    end
+    local offset=root.Position-origin
+    if offset.Magnitude<.1 or offset:Dot(s.dir)<=0 then return unlock(s,"MANUAL") end
+    -- Single rocket stays camera-guided.
+    local anchor=s.items[math.ceil(#s.items/2)].r
+    local delta=root.Position-anchor.Position
+    local lead=math.min(.4,delta.Magnitude/math.max(CRUISE,s.speed))
+    local aim=delta+root.AssemblyLinearVelocity*lead
+    if aim.Magnitude<.1 or aim:Dot(s.dir)<=0 then return unlock(s,"MANUAL") end
+    local yaw=math.atan2(-aim.X,-aim.Z)
+    local difference=yaw-s.heading
+    s.yaw=s.heading+math.atan2(math.sin(difference),math.cos(difference))
+    s.pitch=math.clamp(math.asin(math.clamp(aim.Unit.Y,-1,1)),-MAX_PITCH,MAX_PITCH)
+end
+
+local function flyDetached(s,dt)
+    local a,lock=s.detached,s.lock
+    local r=a.r
+    if not eligible(r) then return unlock(s,"ROCKET GONE") end
+    if a.expected then
+        local errorSpeed=(r.AssemblyLinearVelocity-a.expected).Magnitude
+        a.lost=errorSpeed>BOOST*.38 and a.lost+dt or 0
+        if a.lost>.25 then return unlock(s,"SIGNAL LOST") end
+    end
+    local root=opponent(lock.player)
+    if root~=lock.root or not visible(r.Position,root,lock.params) then
+        return unlock(s,"LOCK LOST")
+    end
+    local delta=root.Position-r.Position
+    if delta.Magnitude<.1 or delta:Dot(a.course)<=0 then return unlock(s,"PASS COMPLETE") end
+    local goal=delta+root.AssemblyLinearVelocity*math.min(.4,delta.Magnitude/BOOST)
+    if goal.Magnitude<.1 or goal:Dot(a.course)<=0 then return unlock(s,"LOCK LOST") end
+    local angle=math.acos(math.clamp(a.course:Dot(goal.Unit),-1,1))
+    a.course=a.course:Lerp(goal.Unit,math.min(1,dt*7/math.max(.001,angle))).Unit
+    local up=math.abs(a.course.Y)>.999 and Vector3.new(1,0,0) or Y
+    local facing=CFrame.lookAt(Vector3.zero,a.course,up)
+    local axis,theta=(facing*a.mount*r.CFrame.Rotation:Inverse()):ToAxisAngle()
+    r.AssemblyAngularVelocity=axis*math.min(18,theta*math.min(24,.9/math.max(dt,.001)))
+    a.expected=a.course*BOOST
+    command(r,a.expected)
 end
 
 local function flight(dt)
@@ -382,6 +530,7 @@ local function flight(dt)
     if not s then acquire() return end
     if s.cam~=workspace.CurrentCamera or s.cam.CameraType~=Enum.CameraType.Scriptable then leave() return end
     if not prune(s,dt) then return end
+    if s.detached then flyDetached(s,dt) end
     local items=s.items
     local c=center(items)
     s.center=c
@@ -419,81 +568,6 @@ local function flight(dt)
     end
 end
 
--- One explicit selection per R press. Never transfer a lock to a respawn.
-local function opponent(other)
-    if other==player or other.Parent~=Players then return end
-    if player.Team and other.Team==player.Team and not player.Neutral and not other.Neutral then return end
-    local ch=other.Character
-    if not ch or not ch:IsDescendantOf(workspace) then return end
-    local hum=ch:FindFirstChildOfClass("Humanoid")
-    local root=ch:FindFirstChild("HumanoidRootPart")
-    if hum and hum.Health>0 and root then return root end
-end
-
-local function visible(origin,root,params)
-    local hit=workspace:Raycast(origin,root.Position-origin,params)
-    return not hit or hit.Instance:IsDescendantOf(root.Parent)
-end
-
-local function unlock(s,message)
-    s.lock=nil
-    s.yaw,s.pitch=s.heading,s.elevation
-    sight.Text="+"
-    sight.TextColor3=Color3.fromRGB(237,255,245)
-    badge.Visible=true
-    badge.Text=message
-    s.noticeUntil=clock()+.85
-end
-
-local function toggleLock(s)
-    if s.lock then return unlock(s,"MANUAL") end
-    local origin=s.cam.CFrame.Position
-    local params=RaycastParams.new()
-    local exclude={player.Character}
-    for _,a in ipairs(s.items) do table.insert(exclude,a.r) end
-    params.FilterType=Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances=exclude
-    local best=math.cos(math.rad(7))
-    local chosen
-    for _,other in ipairs(Players:GetPlayers()) do
-        local root=opponent(other)
-        if root then
-            local delta=root.Position-origin
-            local score=delta.Magnitude>.1 and delta.Unit:Dot(s.dir) or -1
-            if score>best and visible(origin,root,params) then
-                best=score
-                chosen={player=other,root=root,params=params}
-            end
-        end
-    end
-    if not chosen then return unlock(s,"NO VISIBLE TARGET") end
-    s.lock=chosen
-    badge.Visible=true
-    badge.Text="LOCK  @"..chosen.player.Name
-    sight.Text="◇"
-    sight.TextColor3=Color3.fromRGB(255,201,95)
-end
-
-local function guide(s,origin)
-    local lock=s.lock
-    local root=opponent(lock.player)
-    if root~=lock.root or not visible(origin,root,lock.params) then
-        return unlock(s,"LOCK LOST")
-    end
-    local offset=root.Position-origin
-    if offset.Magnitude<.1 or offset:Dot(s.dir)<=0 then return unlock(s,"MANUAL") end
-    -- Guide one real center rocket, even when the sight is between two slots.
-    local anchor=s.items[math.ceil(#s.items/2)].r
-    local delta=root.Position-anchor.Position
-    local lead=math.min(.4,delta.Magnitude/math.max(CRUISE,s.speed))
-    local aim=delta+root.AssemblyLinearVelocity*lead
-    if aim.Magnitude<.1 or aim:Dot(s.dir)<=0 then return unlock(s,"MANUAL") end
-    local yaw=math.atan2(-aim.X,-aim.Z)
-    local difference=yaw-s.heading
-    s.yaw=s.heading+math.atan2(math.sin(difference),math.cos(difference))
-    s.pitch=math.clamp(math.asin(math.clamp(aim.Unit.Y,-1,1)),-MAX_PITCH,MAX_PITCH)
-end
-
 local function render(dt)
     local s = live
     if not s then return end
@@ -504,7 +578,7 @@ local function render(dt)
     end
     Input.MouseBehavior = Enum.MouseBehavior.LockCenter
     local move = Input:GetMouseDelta()
-    if s.lock then
+    if s.lock and not s.detached then
         guide(s,cam.CFrame.Position)
     elseif not s.first then
         s.yaw = s.yaw-move.X*SENSITIVITY
@@ -541,7 +615,8 @@ local function render(dt)
         telemetry.Text=string.format("%s  |  %d st/s  |  %d st  |  %d left",
             s.paused and "HOLD" or #s.items==1 and "RC" or "LINE",
             math.floor(velocity.Magnitude/#s.items+.5),math.floor((target-s.launch).Magnitude+.5),#s.items)
-        legend.Text=string.format("R LOCK  U BOOST  K SLOW  L HOLD  [ ] GAP %.1f   END EXIT",s.gap)
+        local action=s.lock and "DROP" or #s.items>1 and "SEND" or "LOCK"
+        legend.Text=string.format("R %s  U BOOST  K SLOW  L %s  [ ] GAP %.1f  END EXIT",action,s.paused and "GO" or "HOLD",s.gap)
     end
 end
 
@@ -564,7 +639,7 @@ bind(Input.InputBegan,function(key,processed)
         local char=player.Character
         local hum=char and char:FindFirstChildOfClass("Humanoid")
         if hum and hum.SeatPart and not live then return end
-        badge.Text="G   MISSILE  2.1.0"
+        badge.Text="G   MISSILE  2.2.0"
         if shot or watch then leave() end
         armed=not armed
         recent={}
@@ -576,7 +651,7 @@ bind(Input.InputBegan,function(key,processed)
     if key.KeyCode==K.LeftBracket or key.KeyCode==K.RightBracket then
         local base=live and math.max(spacing,live.minimum) or spacing
         spacing=math.clamp(base+(key.KeyCode==K.LeftBracket and -1 or 1),3,16)
-        if not live then badge.Text=string.format("MISSILE 2.1.0  GAP %.1f",spacing) end
+        if not live then badge.Text=string.format("MISSILE 2.2.0  GAP %.1f",spacing) end
         return
     end
     if live then
@@ -586,7 +661,7 @@ bind(Input.InputBegan,function(key,processed)
             live.hold=center(live.items)
         end
     elseif key.UserInputType==Enum.UserInputType.MouseButton1 then
-        badge.Text="G   MISSILE  2.1.0"
+        badge.Text="G   MISSILE  2.2.0"
         markShot()
     end
 end)
@@ -611,4 +686,4 @@ bind(Players.PlayerRemoving,function(p) if p==player then shutdown() end end)
 if typeof(script)=="Instance" and script:IsA("LocalScript") then
     bind(script.Destroying,shutdown)
 end
-print("[MissileMode 2.1.0] Ready. G toggles Missile Mode. R toggles lock in flight. End exits.")
+print("[MissileMode 2.2.0] Ready. G toggles Missile Mode. R toggles lock in flight. End exits.")
