@@ -12,7 +12,7 @@ local CRUISE, BOOST, SLOW = 135, 400, 45
 local SENSITIVITY = .0032
 local MAX_PITCH = math.rad(87)
 local NAME = "MissileModeLocal"
-local VERSION="2.0.0"
+local VERSION="2.1.0"
 if shared.ApogeeMissile then shared.ApogeeMissile() end
 local armed = false
 local clock = os.clock
@@ -56,11 +56,11 @@ sight.Text, sight.TextSize, sight.BackgroundTransparency = "+",23,1
 local telemetry = label(438,25,.82,0)
 local legend = label(438,23,.82,25)
 legend.TextSize = 13
-legend.Text = "U BOOST   K SLOW   L HOLD   [ ] GAP   END EXIT"
+legend.Text = "R LOCK  U BOOST  K SLOW  L HOLD  [ ] GAP   END EXIT"
 
 
 local badge = label(226,22,.12,0)
-badge.Text = "G   MISSILE  2.0.0"
+badge.Text = "G   MISSILE  2.1.0"
 local function jeepCamera()
     local taxi=guiRoot:FindFirstChild("MetersRunning")
     return taxi and taxi:GetAttribute("JeepCamera")==true
@@ -182,6 +182,9 @@ end
 local function leave(reason)
     local s = live
     live,watch,shot = nil,nil,nil
+    sight.Text="+"
+    sight.TextColor3=Color3.fromRGB(237,255,245)
+    badge.Text="G   MISSILE  2.1.0"
     display()
     if s then
         for _,a in ipairs(s.items) do
@@ -416,6 +419,81 @@ local function flight(dt)
     end
 end
 
+-- One explicit selection per R press. Never transfer a lock to a respawn.
+local function opponent(other)
+    if other==player or other.Parent~=Players then return end
+    if player.Team and other.Team==player.Team and not player.Neutral and not other.Neutral then return end
+    local ch=other.Character
+    if not ch or not ch:IsDescendantOf(workspace) then return end
+    local hum=ch:FindFirstChildOfClass("Humanoid")
+    local root=ch:FindFirstChild("HumanoidRootPart")
+    if hum and hum.Health>0 and root then return root end
+end
+
+local function visible(origin,root,params)
+    local hit=workspace:Raycast(origin,root.Position-origin,params)
+    return not hit or hit.Instance:IsDescendantOf(root.Parent)
+end
+
+local function unlock(s,message)
+    s.lock=nil
+    s.yaw,s.pitch=s.heading,s.elevation
+    sight.Text="+"
+    sight.TextColor3=Color3.fromRGB(237,255,245)
+    badge.Visible=true
+    badge.Text=message
+    s.noticeUntil=clock()+.85
+end
+
+local function toggleLock(s)
+    if s.lock then return unlock(s,"MANUAL") end
+    local origin=s.cam.CFrame.Position
+    local params=RaycastParams.new()
+    local exclude={player.Character}
+    for _,a in ipairs(s.items) do table.insert(exclude,a.r) end
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances=exclude
+    local best=math.cos(math.rad(7))
+    local chosen
+    for _,other in ipairs(Players:GetPlayers()) do
+        local root=opponent(other)
+        if root then
+            local delta=root.Position-origin
+            local score=delta.Magnitude>.1 and delta.Unit:Dot(s.dir) or -1
+            if score>best and visible(origin,root,params) then
+                best=score
+                chosen={player=other,root=root,params=params}
+            end
+        end
+    end
+    if not chosen then return unlock(s,"NO VISIBLE TARGET") end
+    s.lock=chosen
+    badge.Visible=true
+    badge.Text="LOCK  @"..chosen.player.Name
+    sight.Text="◇"
+    sight.TextColor3=Color3.fromRGB(255,201,95)
+end
+
+local function guide(s,origin)
+    local lock=s.lock
+    local root=opponent(lock.player)
+    if root~=lock.root or not visible(origin,root,lock.params) then
+        return unlock(s,"LOCK LOST")
+    end
+    local offset=root.Position-origin
+    if offset.Magnitude<.1 or offset:Dot(s.dir)<=0 then return unlock(s,"MANUAL") end
+    -- Guide one real center rocket, even when the sight is between two slots.
+    local anchor=s.items[math.ceil(#s.items/2)].r
+    local delta=root.Position-anchor.Position
+    local lead=math.min(.4,delta.Magnitude/math.max(CRUISE,s.speed))
+    local aim=delta+root.AssemblyLinearVelocity*lead
+    if aim.Magnitude<.1 or aim:Dot(s.dir)<=0 then return unlock(s,"MANUAL") end
+    local yaw=math.atan2(-aim.X,-aim.Z)
+    local difference=yaw-s.heading
+    s.yaw=s.heading+math.atan2(math.sin(difference),math.cos(difference))
+    s.pitch=math.clamp(math.asin(math.clamp(aim.Unit.Y,-1,1)),-MAX_PITCH,MAX_PITCH)
+end
+
 local function render(dt)
     local s = live
     if not s then return end
@@ -426,10 +504,13 @@ local function render(dt)
     end
     Input.MouseBehavior = Enum.MouseBehavior.LockCenter
     local move = Input:GetMouseDelta()
-    if not s.first then
+    if s.lock then
+        guide(s,cam.CFrame.Position)
+    elseif not s.first then
         s.yaw = s.yaw-move.X*SENSITIVITY
         s.pitch = math.clamp(s.pitch-move.Y*SENSITIVITY,-MAX_PITCH,MAX_PITCH)
     end
+    if not s.lock and clock()>=(s.noticeUntil or 0) then badge.Visible=false end
     s.first = false
     local rate = 1-math.exp(-17*dt)
     -- Limit turn speed to what the outer rocket can follow.
@@ -460,7 +541,7 @@ local function render(dt)
         telemetry.Text=string.format("%s  |  %d st/s  |  %d st  |  %d left",
             s.paused and "HOLD" or #s.items==1 and "RC" or "LINE",
             math.floor(velocity.Magnitude/#s.items+.5),math.floor((target-s.launch).Magnitude+.5),#s.items)
-        legend.Text=string.format("U BOOST   K SLOW   L HOLD   [ ] GAP %.1f   END EXIT",s.gap)
+        legend.Text=string.format("R LOCK  U BOOST  K SLOW  L HOLD  [ ] GAP %.1f   END EXIT",s.gap)
     end
 end
 
@@ -483,7 +564,7 @@ bind(Input.InputBegan,function(key,processed)
         local char=player.Character
         local hum=char and char:FindFirstChildOfClass("Humanoid")
         if hum and hum.SeatPart and not live then return end
-        badge.Text="G   MISSILE  2.0.0"
+        badge.Text="G   MISSILE  2.1.0"
         if shot or watch then leave() end
         armed=not armed
         recent={}
@@ -495,16 +576,17 @@ bind(Input.InputBegan,function(key,processed)
     if key.KeyCode==K.LeftBracket or key.KeyCode==K.RightBracket then
         local base=live and math.max(spacing,live.minimum) or spacing
         spacing=math.clamp(base+(key.KeyCode==K.LeftBracket and -1 or 1),3,16)
-        if not live then badge.Text=string.format("MISSILE 2.0.0  GAP %.1f",spacing) end
+        if not live then badge.Text=string.format("MISSILE 2.1.0  GAP %.1f",spacing) end
         return
     end
     if live then
+        if key.KeyCode==K.R then toggleLock(live) return end
         if key.KeyCode==K.L then
             live.paused=not live.paused
             live.hold=center(live.items)
         end
     elseif key.UserInputType==Enum.UserInputType.MouseButton1 then
-        badge.Text="G   MISSILE  2.0.0"
+        badge.Text="G   MISSILE  2.1.0"
         markShot()
     end
 end)
@@ -529,4 +611,4 @@ bind(Players.PlayerRemoving,function(p) if p==player then shutdown() end end)
 if typeof(script)=="Instance" and script:IsA("LocalScript") then
     bind(script.Destroying,shutdown)
 end
-print("[MissileMode 2.0.0] Ready. G toggles Missile Mode. End leaves the current flight.")
+print("[MissileMode 2.1.0] Ready. G toggles Missile Mode. R toggles lock in flight. End exits.")
