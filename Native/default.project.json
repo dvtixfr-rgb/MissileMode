@@ -1,0 +1,24 @@
+{
+  "name": "EclipseNative",
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "$ignoreUnknownInstances": true,
+      "EclipseProjectiles": {
+        "$path": "EclipseProjectiles.luau"
+      }
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "$ignoreUnknownInstances": true,
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "$ignoreUnknownInstances": true,
+        "EclipseImpact": {
+          "$path": "EclipseImpact.client.luau"
+        }
+      }
+    }
+  }
+}
